@@ -32,6 +32,9 @@ var __importStar = (this && this.__importStar) || (function () {
         return result;
     };
 })();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 /**
  * SureStep Backend — modules/routines/routines.router.ts
@@ -45,9 +48,11 @@ Object.defineProperty(exports, "__esModule", { value: true });
  * are retired and fail closed with 410 Gone.
  */
 const express_1 = require("express");
+const multer_1 = __importDefault(require("multer"));
 const authenticate_1 = require("../../shared/middleware/authenticate");
 const response_1 = require("../../shared/utils/response");
 const ctrl = __importStar(require("./routines.controller"));
+const patient_media_service_1 = require("../media/patient-media.service");
 const careCircleGuards_1 = require("../../shared/middleware/careCircleGuards");
 const AppError_1 = require("../../shared/errors/AppError");
 const router = (0, express_1.Router)();
@@ -56,6 +61,27 @@ const deprecatedRoutineHandler = (_req, _res, next) => {
     next(new AppError_1.AppError('ENDPOINT_DEPRECATED', 'This legacy routine/task endpoint is retired. Use /patients/:patientId/routines and /patients/:patientId/routines/occurrences; sign off with /routines/occurrences/:occurrenceId/sign-off.', 410));
 };
 // ─── Authoritative Patient Care & Routine Routes (TARGET_ARCHITECTURE.md §8.1) ─
+const routineImageUpload = (0, multer_1.default)({
+    storage: multer_1.default.memoryStorage(),
+    limits: {
+        fileSize: patient_media_service_1.ROUTINE_MEDIA_MAX_BYTES,
+        files: 1,
+    },
+}).single('photo');
+function handleRoutineImageUploadMiddleware(req, res, next) {
+    routineImageUpload(req, res, (err) => {
+        if (!err)
+            return next();
+        if (err instanceof multer_1.default.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+            return next(new AppError_1.AppError('VALIDATION_ERROR', 'Image exceeds the 5 MB size limit', 400));
+        }
+        return next(new AppError_1.AppError('VALIDATION_ERROR', err?.message || 'Invalid image upload payload', 400));
+    });
+}
+// POST   /patients/:patientId/routines/media — upload private routine step reference image
+router.post('/patients/:patientId/routines/media', (0, careCircleGuards_1.requireRoutineDefinitionCRUDAuthority)('patientId'), handleRoutineImageUploadMiddleware, (0, response_1.asyncHandler)(ctrl.uploadInstructionMedia));
+// GET    /patients/:patientId/routines/media/:mediaId — retrieve private routine step image
+router.get('/patients/:patientId/routines/media/:mediaId', (0, careCircleGuards_1.requireActivePatientAssignment)('patientId'), (0, response_1.asyncHandler)(ctrl.getInstructionMedia));
 // POST   /patients/:patientId/routines — create routine definition (care-plan admin only)
 router.post('/patients/:patientId/routines', (0, careCircleGuards_1.requireRoutineDefinitionCRUDAuthority)('patientId'), (0, response_1.asyncHandler)(ctrl.createDefinition));
 // GET    /patients/:patientId/routines — list routine definitions

@@ -12,7 +12,14 @@ import {
   timestamp,
   jsonb,
   doublePrecision,
+  customType,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 export const users = pgTable('users', {
@@ -396,6 +403,22 @@ export const activityAttempts = pgTable('activity_attempts', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+// ─── Private Patient Media Assets (Migration 028) ─────────────────────────────
+export const patientMediaAssets = pgTable('patient_media_assets', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  uploadedBy: uuid('uploaded_by').notNull().references(() => users.id),
+  scope: varchar('scope', { length: 48 }).notNull().default('ROUTINE_INSTRUCTION'),
+  storageBackend: varchar('storage_backend', { length: 16 }).notNull(),
+  storageKey: text('storage_key').notNull(),
+  mimeType: varchar('mime_type', { length: 64 }).notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  contentBytes: bytea('content_bytes'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+});
+
 // ─── Subsystem Inferred Types ─────────────────────────────────────────────────
 export type RoutineDefinition = typeof routineDefinitions.$inferSelect;
 export type NewRoutineDefinition = typeof routineDefinitions.$inferInsert;
@@ -426,6 +449,9 @@ export type NewMemory = typeof memories.$inferInsert;
 
 export type ActivityAttempt = typeof activityAttempts.$inferSelect;
 export type NewActivityAttempt = typeof activityAttempts.$inferInsert;
+
+export type PatientMediaAsset = typeof patientMediaAssets.$inferSelect;
+export type NewPatientMediaAsset = typeof patientMediaAssets.$inferInsert;
 
 
 

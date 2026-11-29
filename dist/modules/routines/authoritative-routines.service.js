@@ -63,6 +63,7 @@ exports.normalizeInstructionsInput = normalizeInstructionsInput;
 exports.normalizeSchedulePattern = normalizeSchedulePattern;
 const config_1 = __importDefault(require("../../db/config"));
 const AppError_1 = require("../../shared/errors/AppError");
+const patient_media_service_1 = require("../media/patient-media.service");
 exports.ROUTINE_CATEGORIES = [
     'MEDICATION',
     'MEAL',
@@ -170,7 +171,11 @@ function validateAndNormalizeSchedulePattern(raw) {
         daysOfWeek,
     };
 }
-function normalizeInstructionsInput(raw) {
+function extractRoutineMediaId(rawUrl) {
+    const match = rawUrl.match(/\/patients\/[0-9a-f-]{36}\/routines\/media\/([0-9a-f-]{36})(?:[?#]|$)/i);
+    return match && (0, patient_media_service_1.isValidUuid)(match[1]) ? match[1] : null;
+}
+function normalizeInstructionsInput(raw, patientId) {
     if (raw === undefined || raw === null)
         return null;
     if (!Array.isArray(raw)) {
@@ -184,22 +189,68 @@ function normalizeInstructionsInput(raw) {
         const description = typeof entry?.description === 'string' && entry.description.trim().length > 0
             ? entry.description.trim()
             : undefined;
+        const rawMediaId = typeof entry?.mediaId === 'string' ? entry.mediaId.trim() : '';
         const rawPhoto = entry?.photoUrl ?? entry?.photo_url ?? null;
         if (typeof rawPhoto === 'string' && rawPhoto.trim().length > 0) {
             const trimmedPhoto = rawPhoto.trim();
             if (trimmedPhoto.startsWith('file://') ||
                 trimmedPhoto.startsWith('content://') ||
-                trimmedPhoto.startsWith('data:')) {
-                throw new AppError_1.AppError('VALIDATION_ERROR', 'Local device URIs and inline base64 images cannot be persisted as routine photos', 400);
+                trimmedPhoto.startsWith('data:') ||
+                trimmedPhoto.includes('/uploads/')) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', 'Local device URIs, inline base64 images, and public /uploads URLs cannot be persisted as routine photos', 400);
             }
         }
+        let mediaId;
+        if (rawMediaId) {
+            if (!(0, patient_media_service_1.isValidUuid)(rawMediaId)) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', `Invalid instruction mediaId on step ${idx + 1}`, 400);
+            }
+            mediaId = rawMediaId;
+        }
+        else if (typeof rawPhoto === 'string' && rawPhoto.trim()) {
+            const parsedId = extractRoutineMediaId(rawPhoto.trim());
+            if (parsedId)
+                mediaId = parsedId;
+        }
+        const photoUrl = mediaId && patientId
+            ? (0, patient_media_service_1.buildRoutineMediaPath)(patientId, mediaId)
+            : typeof rawPhoto === 'string' && rawPhoto.trim()
+                ? rawPhoto.trim()
+                : undefined;
         return {
             id: typeof entry?.id === 'string' && entry.id.trim() ? entry.id.trim() : `step_${idx + 1}`,
             title,
             ...(description ? { description } : {}),
-            ...(typeof rawPhoto === 'string' && rawPhoto.trim() ? { photoUrl: rawPhoto.trim() } : {}),
+            ...(mediaId ? { mediaId } : {}),
+            ...(photoUrl ? { photoUrl } : {}),
         };
     });
+}
+function hydrateRowInstructions(row, fallbackPatientId) {
+    if (!row || !Array.isArray(row.instructions))
+        return row;
+    const pid = row.patient_id || fallbackPatientId;
+    return {
+        ...row,
+        instructions: row.instructions.map((step) => {
+            const mediaId = (0, patient_media_service_1.isValidUuid)(step?.mediaId) ? step.mediaId : undefined;
+            if (mediaId && pid) {
+                return {
+                    ...step,
+                    mediaId,
+                    photoUrl: (0, patient_media_service_1.buildRoutineMediaPath)(pid, mediaId),
+                };
+            }
+            return step;
+        }),
+    };
+}
+function collectMediaIds(instructions) {
+    if (!Array.isArray(instructions))
+        return [];
+    return instructions
+        .map((s) => ((0, patient_media_service_1.isValidUuid)(s?.mediaId) ? s.mediaId : null))
+        .filter((id) => id !== null);
 }
 /**
  * Legacy-compatible read/materialization normalizer for existing stored rows.
@@ -275,11 +326,15 @@ class AuthoritativeRoutinesService {
             throw new AppError_1.AppError('VALIDATION_ERROR', `Category must be one of: ${exports.ROUTINE_CATEGORIES.join(', ')}`, 400);
         }
         const pattern = validateAndNormalizeSchedulePattern(input.schedulePattern);
-        const instructions = normalizeInstructionsInput(input.instructions);
+        const instructions = normalizeInstructionsInput(input.instructions, patientId);
         const notes = typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null;
+        const mediaIds = collectMediaIds(instructions);
         const client = await config_1.default.connect();
         try {
             await client.query('BEGIN');
+            if (mediaIds.length > 0) {
+                await patient_media_service_1.patientMediaService.assertMediaOwnedByPatient(patientId, mediaIds, client);
+            }
             const res = await client.query(`INSERT INTO routine_definitions (
            patient_id, title, category, description, instructions, notes, schedule_pattern, is_active, created_by
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8)
@@ -293,7 +348,7 @@ class AuthoritativeRoutinesService {
                 JSON.stringify(pattern),
                 actorId,
             ]);
-            const definition = res.rows[0];
+            const definition = hydrateRowInstructions(res.rows[0], patientId);
             await this.materializeDefinition(definition, client);
             await client.query('COMMIT');
             await this.notifyRoutineDefinitionChanged(patientId, definition.id, 'created');
@@ -326,8 +381,10 @@ class AuthoritativeRoutinesService {
             const newCategory = input.category !== undefined ? input.category : current.category;
             const newDesc = input.description !== undefined ? input.description : current.description;
             const newInstructions = input.instructions !== undefined
-                ? normalizeInstructionsInput(input.instructions)
+                ? normalizeInstructionsInput(input.instructions, patientId)
                 : current.instructions;
+            const previousMediaIds = collectMediaIds(current.instructions);
+            const nextMediaIds = collectMediaIds(newInstructions);
             const newNotes = input.notes !== undefined
                 ? (typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null)
                 : current.notes;
@@ -340,6 +397,9 @@ class AuthoritativeRoutinesService {
             }
             if (input.category !== undefined && !exports.ROUTINE_CATEGORIES.includes(newCategory)) {
                 throw new AppError_1.AppError('VALIDATION_ERROR', `Category must be one of: ${exports.ROUTINE_CATEGORIES.join(', ')}`, 400);
+            }
+            if (input.instructions !== undefined && nextMediaIds.length > 0) {
+                await patient_media_service_1.patientMediaService.assertMediaOwnedByPatient(patientId, nextMediaIds, client);
             }
             const res = await client.query(`UPDATE routine_definitions
          SET title = $1, category = $2, description = $3, instructions = $4, notes = $5,
@@ -356,12 +416,19 @@ class AuthoritativeRoutinesService {
                 routineId,
                 patientId,
             ]);
+            if (input.instructions !== undefined) {
+                const nextSet = new Set(nextMediaIds);
+                const removedMediaIds = previousMediaIds.filter((id) => !nextSet.has(id));
+                if (removedMediaIds.length > 0) {
+                    await patient_media_service_1.patientMediaService.cleanupUnreferencedMedia(patientId, removedMediaIds, client);
+                }
+            }
             await client.query(`UPDATE routine_occurrences
          SET status = 'CANCELLED'
          WHERE routine_id = $1
            AND status = 'SCHEDULED'
            AND scheduled_date >= CURRENT_DATE`, [routineId]);
-            const definition = res.rows[0];
+            const definition = hydrateRowInstructions(res.rows[0], patientId);
             if (definition.is_active) {
                 await this.materializeDefinition(definition, client);
             }
@@ -388,7 +455,7 @@ class AuthoritativeRoutinesService {
         }
         sql += ` ORDER BY created_at DESC`;
         const res = await config_1.default.query(sql, [patientId]);
-        return res.rows;
+        return res.rows.map((row) => hydrateRowInstructions(row, patientId));
     }
     /**
      * 4. Get a single Routine Definition.
@@ -398,7 +465,7 @@ class AuthoritativeRoutinesService {
         if (!res.rows[0]) {
             throw new AppError_1.AppError('NOT_FOUND', 'Routine definition not found for this patient', 404);
         }
-        return res.rows[0];
+        return hydrateRowInstructions(res.rows[0], patientId);
     }
     /**
      * 5. Delete (deactivate) a Routine Definition.
@@ -445,7 +512,7 @@ class AuthoritativeRoutinesService {
        LEFT JOIN routine_completions c ON o.id = c.occurrence_id
        WHERE o.patient_id = $1 AND o.scheduled_date = COALESCE($2::date, CURRENT_DATE)
        ORDER BY o.scheduled_time ASC`, [patientId, date || null]);
-        return res.rows;
+        return res.rows.map((row) => hydrateRowInstructions(row, patientId));
     }
     /**
      * 7. Sign off a Routine Occurrence.

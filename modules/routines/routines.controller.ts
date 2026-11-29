@@ -7,6 +7,7 @@ import { ok, created } from '../../shared/utils/response';
 import { authoritativeRoutinesService } from './authoritative-routines.service';
 import { AppError } from '../../shared/errors/AppError';
 import pool from '../../db/config';
+import { patientMediaService } from '../media/patient-media.service';
 
 // ─── Authoritative Routine Handlers ──────────────────────────────────────────
 
@@ -59,6 +60,38 @@ export async function listOccurrences(req: Request, res: Response) {
     req.query.date as string | undefined,
   );
   ok(res, { occurrences });
+}
+
+export async function uploadInstructionMedia(req: Request, res: Response) {
+  if (!req.file || !req.file.buffer) {
+    throw new AppError('VALIDATION_ERROR', 'No photo file provided', 400);
+  }
+  const stored = await patientMediaService.uploadRoutineInstructionImage(
+    req.params.patientId,
+    req.user!.id,
+    req.file.buffer,
+    req.file.mimetype,
+  );
+  created(res, {
+    mediaId: stored.mediaId,
+    photoUrl: stored.photoUrl,
+    mimeType: stored.mimeType,
+    sizeBytes: stored.sizeBytes,
+    storageBackend: stored.storageBackend,
+  });
+}
+
+export async function getInstructionMedia(req: Request, res: Response) {
+  const media = await patientMediaService.getRoutineInstructionImage(
+    req.params.patientId,
+    req.params.mediaId,
+  );
+  res.setHeader('Content-Type', media.mimeType);
+  res.setHeader('Content-Length', String(media.sizeBytes));
+  res.setHeader('ETag', `"${media.sha256}"`);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.status(200).send(media.buffer);
 }
 
 export async function signOffOccurrence(req: Request, res: Response) {

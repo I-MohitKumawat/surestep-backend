@@ -23,6 +23,11 @@
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { User } from '../../shared/types';
+import {
+  buildRoutineMediaPath,
+  isValidUuid,
+  patientMediaService,
+} from '../media/patient-media.service';
 
 export interface RoutineSchedulePatternInput {
   frequency?: string;
@@ -35,6 +40,7 @@ export interface RoutineInstructionInput {
   id: string;
   title: string;
   description?: string;
+  mediaId?: string | null;
   photoUrl?: string | null;
 }
 
@@ -181,7 +187,15 @@ export function validateAndNormalizeSchedulePattern(raw: unknown): NormalizedSch
   };
 }
 
-export function normalizeInstructionsInput(raw: unknown): RoutineInstructionInput[] | null {
+function extractRoutineMediaId(rawUrl: string): string | null {
+  const match = rawUrl.match(/\/patients\/[0-9a-f-]{36}\/routines\/media\/([0-9a-f-]{36})(?:[?#]|$)/i);
+  return match && isValidUuid(match[1]) ? match[1] : null;
+}
+
+export function normalizeInstructionsInput(
+  raw: unknown,
+  patientId?: string,
+): RoutineInstructionInput[] | null {
   if (raw === undefined || raw === null) return null;
   if (!Array.isArray(raw)) {
     throw new AppError('VALIDATION_ERROR', 'instructions must be an array of steps', 400);
@@ -195,28 +209,79 @@ export function normalizeInstructionsInput(raw: unknown): RoutineInstructionInpu
       typeof entry?.description === 'string' && entry.description.trim().length > 0
         ? entry.description.trim()
         : undefined;
+
+    const rawMediaId = typeof entry?.mediaId === 'string' ? entry.mediaId.trim() : '';
     const rawPhoto = entry?.photoUrl ?? entry?.photo_url ?? null;
     if (typeof rawPhoto === 'string' && rawPhoto.trim().length > 0) {
       const trimmedPhoto = rawPhoto.trim();
       if (
         trimmedPhoto.startsWith('file://') ||
         trimmedPhoto.startsWith('content://') ||
-        trimmedPhoto.startsWith('data:')
+        trimmedPhoto.startsWith('data:') ||
+        trimmedPhoto.includes('/uploads/')
       ) {
         throw new AppError(
           'VALIDATION_ERROR',
-          'Local device URIs and inline base64 images cannot be persisted as routine photos',
+          'Local device URIs, inline base64 images, and public /uploads URLs cannot be persisted as routine photos',
           400,
         );
       }
     }
+
+    let mediaId: string | undefined;
+    if (rawMediaId) {
+      if (!isValidUuid(rawMediaId)) {
+        throw new AppError('VALIDATION_ERROR', `Invalid instruction mediaId on step ${idx + 1}`, 400);
+      }
+      mediaId = rawMediaId;
+    } else if (typeof rawPhoto === 'string' && rawPhoto.trim()) {
+      const parsedId = extractRoutineMediaId(rawPhoto.trim());
+      if (parsedId) mediaId = parsedId;
+    }
+
+    const photoUrl = mediaId && patientId
+      ? buildRoutineMediaPath(patientId, mediaId)
+      : typeof rawPhoto === 'string' && rawPhoto.trim()
+        ? rawPhoto.trim()
+        : undefined;
+
     return {
       id: typeof entry?.id === 'string' && entry.id.trim() ? entry.id.trim() : `step_${idx + 1}`,
       title,
       ...(description ? { description } : {}),
-      ...(typeof rawPhoto === 'string' && rawPhoto.trim() ? { photoUrl: rawPhoto.trim() } : {}),
+      ...(mediaId ? { mediaId } : {}),
+      ...(photoUrl ? { photoUrl } : {}),
     };
   });
+}
+
+function hydrateRowInstructions<T extends { patient_id?: string; instructions?: any }>(
+  row: T,
+  fallbackPatientId?: string,
+): T {
+  if (!row || !Array.isArray(row.instructions)) return row;
+  const pid = row.patient_id || fallbackPatientId;
+  return {
+    ...row,
+    instructions: row.instructions.map((step: any) => {
+      const mediaId = isValidUuid(step?.mediaId) ? step.mediaId : undefined;
+      if (mediaId && pid) {
+        return {
+          ...step,
+          mediaId,
+          photoUrl: buildRoutineMediaPath(pid, mediaId),
+        };
+      }
+      return step;
+    }),
+  };
+}
+
+function collectMediaIds(instructions: unknown): string[] {
+  if (!Array.isArray(instructions)) return [];
+  return instructions
+    .map((s: any) => (isValidUuid(s?.mediaId) ? s.mediaId : null))
+    .filter((id: string | null): id is string => id !== null);
 }
 
 /**
@@ -324,12 +389,16 @@ export class AuthoritativeRoutinesService {
     }
 
     const pattern = validateAndNormalizeSchedulePattern(input.schedulePattern);
-    const instructions = normalizeInstructionsInput(input.instructions);
+    const instructions = normalizeInstructionsInput(input.instructions, patientId);
     const notes = typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null;
+    const mediaIds = collectMediaIds(instructions);
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      if (mediaIds.length > 0) {
+        await patientMediaService.assertMediaOwnedByPatient(patientId, mediaIds, client);
+      }
       const res = await client.query(
         `INSERT INTO routine_definitions (
            patient_id, title, category, description, instructions, notes, schedule_pattern, is_active, created_by
@@ -347,7 +416,7 @@ export class AuthoritativeRoutinesService {
         ],
       );
 
-      const definition = res.rows[0];
+      const definition = hydrateRowInstructions(res.rows[0], patientId);
       await this.materializeDefinition(definition, client);
       await client.query('COMMIT');
       await this.notifyRoutineDefinitionChanged(patientId, definition.id, 'created');
@@ -385,8 +454,10 @@ export class AuthoritativeRoutinesService {
       const newDesc = input.description !== undefined ? input.description : current.description;
       const newInstructions =
         input.instructions !== undefined
-          ? normalizeInstructionsInput(input.instructions)
+          ? normalizeInstructionsInput(input.instructions, patientId)
           : current.instructions;
+      const previousMediaIds = collectMediaIds(current.instructions);
+      const nextMediaIds = collectMediaIds(newInstructions);
       const newNotes =
         input.notes !== undefined
           ? (typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null)
@@ -405,6 +476,10 @@ export class AuthoritativeRoutinesService {
           `Category must be one of: ${ROUTINE_CATEGORIES.join(', ')}`,
           400,
         );
+      }
+
+      if (input.instructions !== undefined && nextMediaIds.length > 0) {
+        await patientMediaService.assertMediaOwnedByPatient(patientId, nextMediaIds, client);
       }
 
       const res = await client.query(
@@ -426,6 +501,14 @@ export class AuthoritativeRoutinesService {
         ],
       );
 
+      if (input.instructions !== undefined) {
+        const nextSet = new Set(nextMediaIds);
+        const removedMediaIds = previousMediaIds.filter((id) => !nextSet.has(id));
+        if (removedMediaIds.length > 0) {
+          await patientMediaService.cleanupUnreferencedMedia(patientId, removedMediaIds, client);
+        }
+      }
+
       await client.query(
         `UPDATE routine_occurrences
          SET status = 'CANCELLED'
@@ -435,7 +518,7 @@ export class AuthoritativeRoutinesService {
         [routineId],
       );
 
-      const definition = res.rows[0];
+      const definition = hydrateRowInstructions(res.rows[0], patientId);
       if (definition.is_active) {
         await this.materializeDefinition(definition, client);
       }
@@ -464,7 +547,7 @@ export class AuthoritativeRoutinesService {
     sql += ` ORDER BY created_at DESC`;
 
     const res = await pool.query(sql, [patientId]);
-    return res.rows;
+    return res.rows.map((row) => hydrateRowInstructions(row, patientId));
   }
 
   /**
@@ -478,7 +561,7 @@ export class AuthoritativeRoutinesService {
     if (!res.rows[0]) {
       throw new AppError('NOT_FOUND', 'Routine definition not found for this patient', 404);
     }
-    return res.rows[0];
+    return hydrateRowInstructions(res.rows[0], patientId);
   }
 
   /**
@@ -539,7 +622,7 @@ export class AuthoritativeRoutinesService {
       [patientId, date || null],
     );
 
-    return res.rows;
+    return res.rows.map((row) => hydrateRowInstructions(row, patientId));
   }
 
   /**

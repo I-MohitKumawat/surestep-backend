@@ -9,10 +9,12 @@
  * Legacy routine-template, task-instance, attachment, and adherence endpoints
  * are retired and fail closed with 410 Gone.
  */
-import { Router } from 'express';
+import { NextFunction, Request, Response, Router } from 'express';
+import multer from 'multer';
 import { authenticate } from '../../shared/middleware/authenticate';
 import { asyncHandler } from '../../shared/utils/response';
 import * as ctrl from './routines.controller';
+import { ROUTINE_MEDIA_MAX_BYTES } from '../media/patient-media.service';
 
 import {
   requireRoutineDefinitionCRUDAuthority,
@@ -34,6 +36,37 @@ const deprecatedRoutineHandler = (_req: any, _res: any, next: any) => {
 };
 
 // ─── Authoritative Patient Care & Routine Routes (TARGET_ARCHITECTURE.md §8.1) ─
+
+const routineImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: ROUTINE_MEDIA_MAX_BYTES,
+    files: 1,
+  },
+}).single('photo');
+
+function handleRoutineImageUploadMiddleware(req: Request, res: Response, next: NextFunction) {
+  routineImageUpload(req, res, (err: any) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      return next(new AppError('VALIDATION_ERROR', 'Image exceeds the 5 MB size limit', 400));
+    }
+    return next(new AppError('VALIDATION_ERROR', err?.message || 'Invalid image upload payload', 400));
+  });
+}
+
+// POST   /patients/:patientId/routines/media — upload private routine step reference image
+router.post('/patients/:patientId/routines/media',
+  requireRoutineDefinitionCRUDAuthority('patientId'),
+  handleRoutineImageUploadMiddleware,
+  asyncHandler(ctrl.uploadInstructionMedia),
+);
+
+// GET    /patients/:patientId/routines/media/:mediaId — retrieve private routine step image
+router.get('/patients/:patientId/routines/media/:mediaId',
+  requireActivePatientAssignment('patientId'),
+  asyncHandler(ctrl.getInstructionMedia),
+);
 
 // POST   /patients/:patientId/routines — create routine definition (care-plan admin only)
 router.post('/patients/:patientId/routines',

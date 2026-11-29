@@ -1,8 +1,13 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.activityAttempts = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
+exports.patientMediaAssets = exports.activityAttempts = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
 const drizzle_orm_1 = require("drizzle-orm");
 const pg_core_1 = require("drizzle-orm/pg-core");
+const bytea = (0, pg_core_1.customType)({
+    dataType() {
+        return 'bytea';
+    },
+});
 // ─── Users ───────────────────────────────────────────────────────────────────
 exports.users = (0, pg_core_1.pgTable)('users', {
     id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
@@ -334,5 +339,20 @@ exports.activityAttempts = (0, pg_core_1.pgTable)('activity_attempts', {
     completed: (0, pg_core_1.boolean)('completed').notNull().default(false),
     metrics: (0, pg_core_1.jsonb)('metrics').notNull().default({}),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+// ─── Private Patient Media Assets (Migration 028) ─────────────────────────────
+exports.patientMediaAssets = (0, pg_core_1.pgTable)('patient_media_assets', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    uploadedBy: (0, pg_core_1.uuid)('uploaded_by').notNull().references(() => exports.users.id),
+    scope: (0, pg_core_1.varchar)('scope', { length: 48 }).notNull().default('ROUTINE_INSTRUCTION'),
+    storageBackend: (0, pg_core_1.varchar)('storage_backend', { length: 16 }).notNull(),
+    storageKey: (0, pg_core_1.text)('storage_key').notNull(),
+    mimeType: (0, pg_core_1.varchar)('mime_type', { length: 64 }).notNull(),
+    sizeBytes: (0, pg_core_1.integer)('size_bytes').notNull(),
+    sha256: (0, pg_core_1.varchar)('sha256', { length: 64 }).notNull(),
+    contentBytes: bytea('content_bytes'),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+    deletedAt: (0, pg_core_1.timestamp)('deleted_at', { withTimezone: true }),
 });
 //# sourceMappingURL=index.js.map

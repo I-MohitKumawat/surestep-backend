@@ -30,6 +30,7 @@ export interface RoutineInstructionInput {
     id: string;
     title: string;
     description?: string;
+    mediaId?: string | null;
     photoUrl?: string | null;
 }
 export interface CreateRoutineDefinitionInput {
@@ -65,7 +66,7 @@ export declare const OCCURRENCE_HORIZON_DAYS = 14;
  * defaulting to 09:00 or all days.
  */
 export declare function validateAndNormalizeSchedulePattern(raw: unknown): NormalizedSchedulePattern;
-export declare function normalizeInstructionsInput(raw: unknown): RoutineInstructionInput[] | null;
+export declare function normalizeInstructionsInput(raw: unknown, patientId?: string): RoutineInstructionInput[] | null;
 /**
  * Legacy-compatible read/materialization normalizer for existing stored rows.
  */
