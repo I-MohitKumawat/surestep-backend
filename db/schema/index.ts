@@ -283,6 +283,8 @@ export const routineDefinitions = pgTable('routine_definitions', {
   title: varchar('title', { length: 150 }).notNull(),
   category: varchar('category', { length: 30 }).notNull(),
   description: text('description'),
+  instructions: jsonb('instructions'),
+  notes: text('notes'),
   schedulePattern: jsonb('schedule_pattern').notNull().default({}),
   isActive: boolean('is_active').notNull().default(true),
   createdBy: uuid('created_by').notNull().references(() => users.id, { onDelete: 'restrict' }),

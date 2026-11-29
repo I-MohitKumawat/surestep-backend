@@ -100,8 +100,13 @@ class PermissionsService {
             throw new AppError_1.AppError('OWNER_INTRINSIC_AUTHORITY', 'Circle Owner has intrinsic authority and does not receive permission rows', 400);
         }
         const targetUserRes = await config_1.default.query('SELECT role FROM users WHERE id = $1', [targetMember.user_id]);
-        if (targetUserRes.rows[0]?.role === 'PATIENT') {
+        const targetUserRole = targetUserRes.rows[0]?.role;
+        if (targetUserRole === 'PATIENT') {
             throw new AppError_1.AppError('PATIENT_PERMISSIONS_FORBIDDEN', 'Patients cannot receive delegated Circle administration permissions', 400);
+        }
+        const isCaregiverTarget = targetMember.role_in_circle === 'CAREGIVER' || targetUserRole === 'CAREGIVER';
+        if (permissionName === 'Manage Routines' && isCaregiverTarget && !scopedPatientId) {
+            throw new AppError_1.AppError('PATIENT_SCOPE_REQUIRED', 'Patient scope ("patientId") is required when granting "Manage Routines" to a caregiver', 400);
         }
         // 4. Verify granting actor authority
         const isOwner = actorId === circle.owner_id;
@@ -220,14 +225,25 @@ class PermissionsService {
         if (circle.owner_id === userId && !(permissionName === 'Manage Routines' && userRole === 'CAREGIVER')) {
             return true;
         }
+        // Caregiver routine management is strictly patient-scoped (never Circle-wide).
+        if (permissionName === 'Manage Routines' && userRole === 'CAREGIVER' && !patientId) {
+            return false;
+        }
         // Check delegated permission row. Patients never hold delegated Circle authority.
         const permRes = patientId
-            ? await config_1.default.query(`SELECT p.id FROM circle_permissions p
-           JOIN care_circle_members m ON p.member_id = m.id
-           JOIN users u ON u.id = m.user_id
-           WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
-             AND u.role <> 'PATIENT'
-             AND (p.patient_id IS NULL OR p.patient_id = $4)`, [circleId, userId, permissionName, patientId])
+            ? userRole === 'CAREGIVER' && permissionName === 'Manage Routines'
+                ? await config_1.default.query(`SELECT p.id FROM circle_permissions p
+             JOIN care_circle_members m ON p.member_id = m.id
+             JOIN users u ON u.id = m.user_id
+             WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
+               AND u.role <> 'PATIENT'
+               AND p.patient_id = $4`, [circleId, userId, permissionName, patientId])
+                : await config_1.default.query(`SELECT p.id FROM circle_permissions p
+             JOIN care_circle_members m ON p.member_id = m.id
+             JOIN users u ON u.id = m.user_id
+             WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
+               AND u.role <> 'PATIENT'
+               AND (p.patient_id IS NULL OR p.patient_id = $4)`, [circleId, userId, permissionName, patientId])
             : await config_1.default.query(`SELECT p.id FROM circle_permissions p
            JOIN care_circle_members m ON p.member_id = m.id
            JOIN users u ON u.id = m.user_id
@@ -320,7 +336,16 @@ class PermissionsService {
         }
         const toAdd = [...requested].filter((perm) => !existing.has(perm));
         const toRemove = [...existing].filter((perm) => !requested.has(perm));
+        const isCaregiverTarget = targetMember.role_in_circle === 'CAREGIVER' || targetMember.user_role === 'CAREGIVER';
         const syncRoutineScope = requested.has('Manage Routines') && normalizedRoutinePatients !== null;
+        if (isCaregiverTarget && requested.has('Manage Routines')) {
+            if (normalizedRoutinePatients !== null && normalizedRoutinePatients.length === 0) {
+                throw new AppError_1.AppError('PATIENT_SCOPE_REQUIRED', 'At least one patient must be selected when granting "Manage Routines" to a caregiver', 400);
+            }
+            if (normalizedRoutinePatients === null && toAdd.includes('Manage Routines')) {
+                throw new AppError_1.AppError('PATIENT_SCOPE_REQUIRED', 'Patient scope ("routinePatientIds") is required when granting "Manage Routines" to a caregiver', 400);
+            }
+        }
         const client = await config_1.default.connect();
         try {
             await client.query('BEGIN');

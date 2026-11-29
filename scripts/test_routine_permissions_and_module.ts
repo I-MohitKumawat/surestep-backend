@@ -17,6 +17,11 @@ import type { NextFunction, Request, Response } from 'express';
 import pool from '../db/config';
 import { PermissionsService } from '../modules/care-circles/permissions.service';
 import {
+  authoritativeRoutinesService,
+  normalizeInstructionsInput,
+  validateAndNormalizeSchedulePattern,
+} from '../modules/routines/authoritative-routines.service';
+import {
   requireActivePatientAssignment,
   requireOccurrenceSignOffAuthority,
   requireRoutineDefinitionCRUDAuthority,
@@ -38,7 +43,29 @@ interface MockState {
   }>;
   relationships: Array<{ id: string; circle_id: string; caregiver_id: string; status: string }>;
   patientAssignments: Array<{ id: string; relationship_id: string; patient_id: string; is_active: boolean }>;
-  occurrences: Array<{ id: string; routine_id: string; patient_id: string }>;
+  definitions: Array<{
+    id: string;
+    patient_id: string;
+    title: string;
+    category: string;
+    description: string | null;
+    instructions: any;
+    notes: string | null;
+    schedule_pattern: any;
+    is_active: boolean;
+    created_by: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+  occurrences: Array<{
+    id: string;
+    routine_id: string;
+    patient_id: string;
+    scheduled_date: string;
+    scheduled_time: string;
+    status: string;
+    started_at?: string | null;
+  }>;
 }
 
 function createBaselineState(): MockState {
@@ -83,22 +110,30 @@ function createBaselineState(): MockState {
       { id: 'pa-cg-b', relationship_id: 'rel-cg-1', patient_id: 'patient-assisted-b', is_active: true },
       { id: 'pa-cg-own-a', relationship_id: 'rel-cg-own', patient_id: 'patient-assisted-a', is_active: true },
     ],
+    definitions: [],
     occurrences: [
-      { id: 'occ-a-1', routine_id: 'rtn-a-1', patient_id: 'patient-assisted-a' },
-      { id: 'occ-self-1', routine_id: 'rtn-self-1', patient_id: 'patient-self' },
+      { id: 'occ-a-1', routine_id: 'rtn-a-1', patient_id: 'patient-assisted-a', scheduled_date: '2026-11-28', scheduled_time: '09:00', status: 'SCHEDULED' },
+      { id: 'occ-self-1', routine_id: 'rtn-self-1', patient_id: 'patient-self', scheduled_date: '2026-11-28', scheduled_time: '09:00', status: 'SCHEDULED' },
     ],
   };
 }
 
 let state = createBaselineState();
 let permCounter = 1;
+let defCounter = 1;
+let occCounter = 10;
 
-(pool as any).query = async (sqlRaw: string, params: any[] = []) => {
+async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: any[]; rowCount?: number }> {
   const sql = sqlRaw.replace(/\s+/g, ' ').trim();
 
-  // Caregiver 5-condition routine definition CRUD guard
+  if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+    return { rows: [] };
+  }
+
+  // Caregiver 5-condition routine definition CRUD guard (strictly patient-scoped: p.patient_id = $2)
   if (sql.includes("FROM patient_circle_associations pca") && sql.includes("JOIN circle_permissions p")) {
     const [caregiverId, patientId] = params;
+    const strictPatientOnly = !sql.includes("p.patient_id IS NULL");
     const rows = state.patientCircleAssociations
       .filter((pca) => pca.patient_id === patientId)
       .flatMap((pca) => {
@@ -118,7 +153,7 @@ let permCounter = 1;
               p.member_id === m.id &&
               p.permission_name === 'Manage Routines' &&
               p.granted_by !== caregiverId &&
-              (p.patient_id === null || p.patient_id === patientId),
+              (strictPatientOnly ? p.patient_id === patientId : p.patient_id === null || p.patient_id === patientId),
           ),
         );
       });
@@ -234,10 +269,22 @@ let permCounter = 1;
   }
 
   if (sql.startsWith("INSERT INTO circle_permissions")) {
-    const [memberId, permissionName, maybePatientOrActor, maybeActor] = params;
-    const isScoped = sql.includes("VALUES ($1, $2, $3, $4)");
-    const patientId = isScoped ? maybePatientOrActor : null;
-    const grantedBy = isScoped ? maybeActor : maybePatientOrActor;
+    let memberId: string;
+    let permissionName: string;
+    let patientId: string | null;
+    let grantedBy: string;
+
+    if (sql.includes("VALUES ($1, 'Manage Routines', $2, $3)")) {
+      memberId = params[0];
+      permissionName = 'Manage Routines';
+      patientId = params[1];
+      grantedBy = params[2];
+    } else if (sql.includes("VALUES ($1, $2, $3, $4)")) {
+      [memberId, permissionName, patientId, grantedBy] = params;
+    } else {
+      [memberId, permissionName, grantedBy] = params;
+      patientId = null;
+    }
 
     const existing = state.circlePermissions.find(
       (p) => p.member_id === memberId && p.permission_name === permissionName && p.patient_id === patientId,
@@ -257,6 +304,22 @@ let permCounter = 1;
     return { rows: [created] };
   }
 
+  if (sql.startsWith("DELETE FROM circle_permissions WHERE member_id = $1 AND permission_name = ANY($2::text[])")) {
+    const [memberId, permsToRemove] = params;
+    state.circlePermissions = state.circlePermissions.filter(
+      (p) => !(p.member_id === memberId && permsToRemove.includes(p.permission_name)),
+    );
+    return { rows: [] };
+  }
+
+  if (sql.startsWith("DELETE FROM circle_permissions WHERE member_id = $1 AND permission_name = 'Manage Routines'")) {
+    const [memberId] = params;
+    state.circlePermissions = state.circlePermissions.filter(
+      (p) => !(p.member_id === memberId && p.permission_name === 'Manage Routines'),
+    );
+    return { rows: [] };
+  }
+
   if (sql.startsWith("DELETE FROM circle_permissions")) {
     const [memberId, permissionName, patientId] = params;
     const removed: typeof state.circlePermissions = [];
@@ -271,8 +334,27 @@ let permCounter = 1;
     return { rows: removed.map((r) => ({ id: r.id })) };
   }
 
+  if (sql === "SELECT permission_name FROM circle_permissions WHERE member_id = $1") {
+    const [memberId] = params;
+    return {
+      rows: state.circlePermissions
+        .filter((p) => p.member_id === memberId)
+        .map((p) => ({ permission_name: p.permission_name })),
+    };
+  }
+
+  if (sql.includes("FROM circle_permissions WHERE member_id = $1 ORDER BY granted_at ASC")) {
+    const [memberId] = params;
+    return {
+      rows: state.circlePermissions
+        .filter((p) => p.member_id === memberId)
+        .map((p) => ({ ...p, granted_at: new Date().toISOString() })),
+    };
+  }
+
   if (sql.includes("SELECT p.id FROM circle_permissions p")) {
     const [circleId, userId, permissionName, patientId] = params;
+    const strictPatientOnly = !sql.includes("p.patient_id IS NULL");
     const user = state.users.get(userId);
     if (!user || user.role === 'PATIENT') return { rows: [] };
     const memIds = state.circleMembers
@@ -282,9 +364,175 @@ let permCounter = 1;
       (p) =>
         memIds.includes(p.member_id) &&
         p.permission_name === permissionName &&
-        (!patientId || p.patient_id === null || p.patient_id === patientId),
+        (!patientId
+          ? true
+          : strictPatientOnly
+            ? p.patient_id === patientId
+            : p.patient_id === null || p.patient_id === patientId),
     );
     return { rows: rows.map((r) => ({ id: r.id })) };
+  }
+
+  // Routine Definitions & Occurrences SQL simulation for AuthoritativeRoutinesService
+  if (sql.startsWith("INSERT INTO routine_definitions")) {
+    const [patientId, title, category, description, instructionsJson, notes, patternJson, createdBy] = params;
+    const now = new Date().toISOString();
+    const def = {
+      id: `rtn-${defCounter++}`,
+      patient_id: patientId,
+      title,
+      category,
+      description,
+      instructions: instructionsJson ? JSON.parse(instructionsJson) : null,
+      notes: notes ?? null,
+      schedule_pattern: JSON.parse(patternJson),
+      is_active: true,
+      created_by: createdBy,
+      created_at: now,
+      updated_at: now,
+    };
+    state.definitions.push(def);
+    return { rows: [def] };
+  }
+
+  if (sql.startsWith("SELECT * FROM routine_definitions WHERE id = $1 AND patient_id = $2")) {
+    const [routineId, patientId] = params;
+    const found = state.definitions.find((d) => d.id === routineId && d.patient_id === patientId);
+    return { rows: found ? [found] : [] };
+  }
+
+  if (sql.startsWith("SELECT * FROM routine_definitions WHERE patient_id = $1")) {
+    const [patientId] = params;
+    const onlyActive = sql.includes("is_active = TRUE");
+    const rows = state.definitions.filter(
+      (d) => d.patient_id === patientId && (!onlyActive || d.is_active),
+    );
+    return { rows };
+  }
+
+  if (sql.startsWith("UPDATE routine_definitions SET title = $1")) {
+    const [title, category, desc, instJson, notes, patternJson, isActive, routineId, patientId] = params;
+    const def = state.definitions.find((d) => d.id === routineId && d.patient_id === patientId);
+    if (!def) return { rows: [] };
+    def.title = title;
+    def.category = category;
+    def.description = desc;
+    def.instructions = instJson ? JSON.parse(instJson) : null;
+    def.notes = notes;
+    def.schedule_pattern = JSON.parse(patternJson);
+    def.is_active = isActive;
+    def.updated_at = new Date().toISOString();
+    return { rows: [def] };
+  }
+
+  if (sql.startsWith("UPDATE routine_definitions SET is_active = FALSE")) {
+    const [routineId, patientId] = params;
+    const def = state.definitions.find((d) => d.id === routineId && d.patient_id === patientId);
+    if (!def) return { rows: [] };
+    def.is_active = false;
+    def.updated_at = new Date().toISOString();
+    return { rows: [def] };
+  }
+
+  if (sql.includes("FROM generate_series(")) {
+    const [horizonDays] = params;
+    const rows: Array<{ scheduled_date: string; dow: number }> = [];
+    const base = new Date();
+    base.setUTCHours(0, 0, 0, 0);
+    for (let i = 0; i < Number(horizonDays || 14); i++) {
+      const d = new Date(base.getTime() + i * 86400000);
+      rows.push({
+        scheduled_date: d.toISOString().slice(0, 10),
+        dow: d.getUTCDay(),
+      });
+    }
+    return { rows };
+  }
+
+  if (sql.startsWith("INSERT INTO routine_occurrences")) {
+    const [routineId, patientId, dates, times] = params;
+    const inserted: any[] = [];
+    for (let i = 0; i < dates.length; i++) {
+      const exists = state.occurrences.some(
+        (o) =>
+          o.routine_id === routineId &&
+          o.scheduled_date === dates[i] &&
+          o.scheduled_time === times[i] &&
+          o.status !== 'CANCELLED',
+      );
+      if (!exists) {
+        const row = {
+          id: `occ-${occCounter++}`,
+          routine_id: routineId,
+          patient_id: patientId,
+          scheduled_date: dates[i],
+          scheduled_time: times[i],
+          status: 'SCHEDULED',
+          started_at: null,
+        };
+        state.occurrences.push(row);
+        inserted.push({ id: row.id });
+      }
+    }
+    return { rows: inserted, rowCount: inserted.length };
+  }
+
+  if (sql.startsWith("UPDATE routine_occurrences SET status = 'CANCELLED'")) {
+    const [routineId] = params;
+    const today = new Date().toISOString().slice(0, 10);
+    let count = 0;
+    for (const o of state.occurrences) {
+      if (o.routine_id === routineId && o.status === 'SCHEDULED' && o.scheduled_date >= today) {
+        o.status = 'CANCELLED';
+        count++;
+      }
+    }
+    return { rows: [], rowCount: count };
+  }
+
+  if (sql.startsWith("UPDATE routine_occurrences SET status = 'ONGOING'")) {
+    const patientId = params[0];
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10);
+    const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    let started = 0;
+    for (const o of state.occurrences) {
+      if (patientId && o.patient_id !== patientId) continue;
+      if (
+        o.status === 'SCHEDULED' &&
+        (o.scheduled_date < today || (o.scheduled_date === today && o.scheduled_time <= nowTime))
+      ) {
+        o.status = 'ONGOING';
+        o.started_at = now.toISOString();
+        started++;
+      }
+    }
+    return { rows: [], rowCount: started };
+  }
+
+  if (sql.startsWith("UPDATE routine_occurrences o SET status = 'OVERDUE'")) {
+    const patientId = params[0];
+    const now = new Date();
+    const today = now.toISOString().slice(0, 10);
+    const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    let overdue = 0;
+    for (const o of state.occurrences) {
+      if (patientId && o.patient_id !== patientId) continue;
+      if (o.status !== 'ONGOING') continue;
+      const hasArrivedLater = state.occurrences.some(
+        (n) =>
+          n.routine_id === o.routine_id &&
+          n.status !== 'CANCELLED' &&
+          (n.scheduled_date > o.scheduled_date ||
+            (n.scheduled_date === o.scheduled_date && n.scheduled_time > o.scheduled_time)) &&
+          (n.scheduled_date < today || (n.scheduled_date === today && n.scheduled_time <= nowTime)),
+      );
+      if (hasArrivedLater) {
+        o.status = 'OVERDUE';
+        overdue++;
+      }
+    }
+    return { rows: [], rowCount: overdue };
   }
 
   // CareCircle notification lookups inside notifyPermissionsChanged
@@ -293,7 +541,13 @@ let permCounter = 1;
   }
 
   throw new Error(`Unexpected SQL in mock pool: ${sql}`);
-};
+}
+
+(pool as any).query = handleQuery;
+(pool as any).connect = async () => ({
+  query: handleQuery,
+  release: () => undefined,
+});
 
 async function runGuard(
   mw: (req: Request, res: Response, next: NextFunction) => Promise<void> | void,
@@ -479,7 +733,150 @@ async function runTests() {
     }
   }
 
-  console.log('✅ All 15 routine authorization & universal module checks passed!');
+  // 16. Strict Caregiver patient scope for Manage Routines (Phase E1)
+  {
+    state = createBaselineState();
+    // Legacy unscoped row (patient_id: null) must NOT authorize a caregiver
+    state.circlePermissions.push({
+      id: 'perm-legacy-unscoped',
+      member_id: 'mem-cg',
+      permission_name: 'Manage Routines',
+      patient_id: null,
+      granted_by: 'family-owner',
+    });
+
+    const unscopedGuard = await runGuard(crudGuard, { id: 'caregiver-main', role: 'CAREGIVER' }, { patientId: 'patient-assisted-a' });
+    assert.equal(unscopedGuard.allowed, false, 'Legacy unscoped Manage Routines row must NOT authorize caregiver');
+    assert.equal(
+      await permissionsService.hasPermission('circle-1', 'caregiver-main', 'Manage Routines', 'patient-assisted-a'),
+      false,
+      'hasPermission must return false for caregiver with legacy unscoped row',
+    );
+    assert.equal(
+      await permissionsService.hasPermission('circle-1', 'caregiver-main', 'Manage Routines', null),
+      false,
+      'hasPermission must return false for caregiver when patientId is omitted',
+    );
+
+    await assert.rejects(
+      () => permissionsService.grantPermission('circle-1', 'family-owner', 'mem-cg', 'Manage Routines', null),
+      (err: any) => err?.code === 'PATIENT_SCOPE_REQUIRED',
+      'grantPermission must reject null patientId for caregiver Manage Routines',
+    );
+    await assert.rejects(
+      () => permissionsService.setMemberPermissions('circle-1', 'family-owner', 'mem-cg', ['Manage Routines'], []),
+      (err: any) => err?.code === 'PATIENT_SCOPE_REQUIRED',
+      'setMemberPermissions must reject empty routinePatientIds for caregiver Manage Routines',
+    );
+
+    // Scoped permission via setMemberPermissions grants A only; newly associated Patient C remains unauthorized
+    await permissionsService.setMemberPermissions('circle-1', 'family-owner', 'mem-cg', ['Manage Routines'], ['patient-assisted-a']);
+    state.patientCircleAssociations.push({ patient_id: 'patient-assisted-c', circle_id: 'circle-1' });
+    state.patientAssignments.push({ id: 'pa-cg-c', relationship_id: 'rel-cg-1', patient_id: 'patient-assisted-c', is_active: true });
+
+    assert.equal((await runGuard(crudGuard, { id: 'caregiver-main', role: 'CAREGIVER' }, { patientId: 'patient-assisted-a' })).allowed, true);
+    assert.equal((await runGuard(crudGuard, { id: 'caregiver-main', role: 'CAREGIVER' }, { patientId: 'patient-assisted-c' })).allowed, false);
+  }
+
+  // 17. Backend strict schedule pattern validator (Phase A3/A4/A5)
+  {
+    const valid = validateAndNormalizeSchedulePattern({
+      frequency: 'WEEKLY',
+      times: ['18:30', '9:05'],
+      daysOfWeek: [5, 1],
+    });
+    assert.deepEqual(valid, {
+      frequency: 'WEEKLY',
+      time: '09:05',
+      times: ['09:05', '18:30'],
+      daysOfWeek: [1, 5],
+    });
+
+    for (const bad of [
+      { frequency: 'DAILY', times: [] },
+      { frequency: 'DAILY', times: ['25:99'] },
+      { frequency: 'DAILY', times: ['12:75'] },
+      { frequency: 'DAILY', times: ['abc'] },
+      { frequency: 'DAILY', times: ['09:00', '09:00'] },
+      { frequency: 'WEEKLY', times: ['09:00'], daysOfWeek: [] },
+      { frequency: 'MONTHLY', times: ['09:00'] },
+    ]) {
+      assert.throws(
+        () => validateAndNormalizeSchedulePattern(bad),
+        (err: any) => err?.code === 'VALIDATION_ERROR',
+      );
+    }
+  }
+
+  // 18. Backend canonical instructions validator (Phase B1/B3/B4)
+  {
+    assert.deepEqual(normalizeInstructionsInput([]), []);
+    assert.equal(normalizeInstructionsInput(null), null);
+
+    const normalized = normalizeInstructionsInput([
+      { id: '', title: '  Drink water  ', description: ' Full glass ' },
+    ]);
+    assert.equal(normalized?.length, 1);
+    assert.equal(normalized?.[0].title, 'Drink water');
+    assert.equal(normalized?.[0].description, 'Full glass');
+
+    assert.throws(
+      () => normalizeInstructionsInput([{ id: 'empty', title: '   ', description: '' }]),
+      (err: any) => err?.code === 'VALIDATION_ERROR',
+      'Explicit instruction step with empty title must fail strict validation',
+    );
+
+    for (const uri of ['file:///tmp/a.jpg', 'content://media/1', 'data:image/png;base64,AAA']) {
+      assert.throws(
+        () => normalizeInstructionsInput([{ id: '1', title: 'Step', photoUrl: uri }]),
+        (err: any) => err?.code === 'VALIDATION_ERROR',
+      );
+    }
+  }
+
+  // 19 & 20. Definition CRUD + inactive filtering + multi-time/weekly horizon materialization (Phase B/C/G)
+  {
+    state = createBaselineState();
+    const created = await authoritativeRoutinesService.createDefinition('patient-self', 'patient-self', {
+      title: 'Physio Stretch',
+      category: 'EXERCISE',
+      description: 'Shoulder exercises',
+      instructions: [{ id: 's1', title: 'Warm up', description: '2 minutes' }],
+      notes: 'Stop if sore',
+      schedulePattern: { frequency: 'WEEKLY', times: ['08:00', '20:00'], daysOfWeek: [0, 1, 2, 3, 4, 5, 6] },
+    });
+    assert.equal(created.notes, 'Stop if sore');
+    assert.equal(created.instructions.length, 1);
+    const createdOccs = state.occurrences.filter((o) => o.routine_id === created.id);
+    assert.equal(createdOccs.length, 14 * 2, '14-day horizon * 2 daily times = 28 scheduled occurrences');
+
+    // Pause definition -> onlyActive=true excludes it, onlyActive=false (includeInactive) retains it
+    await authoritativeRoutinesService.updateDefinition('patient-self', created.id, { isActive: false });
+    const activeOnly = await authoritativeRoutinesService.getDefinitions('patient-self', true);
+    const allDefs = await authoritativeRoutinesService.getDefinitions('patient-self', false);
+    assert.equal(activeOnly.length, 0);
+    assert.equal(allDefs.length, 1);
+    assert.equal(allDefs[0].is_active, false);
+  }
+
+  // 21. Occurrence sweep lifecycle: SCHEDULED -> ONGOING -> OVERDUE without mutating COMPLETED (Phase G)
+  {
+    state = createBaselineState();
+    state.occurrences = [
+      { id: 'occ-past', routine_id: 'rtn-1', patient_id: 'patient-self', scheduled_date: '2020-01-01', scheduled_time: '08:00', status: 'SCHEDULED' },
+      { id: 'occ-later', routine_id: 'rtn-1', patient_id: 'patient-self', scheduled_date: '2020-01-02', scheduled_time: '08:00', status: 'SCHEDULED' },
+      { id: 'occ-done', routine_id: 'rtn-1', patient_id: 'patient-self', scheduled_date: '2020-01-01', scheduled_time: '06:00', status: 'COMPLETED' },
+      { id: 'occ-future', routine_id: 'rtn-1', patient_id: 'patient-self', scheduled_date: '2099-01-01', scheduled_time: '08:00', status: 'SCHEDULED' },
+    ];
+    await authoritativeRoutinesService.sweepOccurrenceStates('patient-self');
+    const byId = Object.fromEntries(state.occurrences.map((o) => [o.id, o.status]));
+    assert.equal(byId['occ-past'], 'OVERDUE', 'Earlier slot superseded by later arrived slot transitions SCHEDULED -> ONGOING -> OVERDUE');
+    assert.equal(byId['occ-later'], 'ONGOING', 'Latest arrived slot transitions SCHEDULED -> ONGOING');
+    assert.equal(byId['occ-done'], 'COMPLETED', 'Completed occurrence must never be altered');
+    assert.equal(byId['occ-future'], 'SCHEDULED', 'Future occurrence remains SCHEDULED');
+  }
+
+  console.log('✅ All 21 routine authorization, strict validation, scheduling & lifecycle checks passed!');
 }
 
 runTests().catch((err) => {

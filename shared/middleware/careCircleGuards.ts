@@ -252,7 +252,7 @@ export function requireActivePatientAssignment(patientIdParam = 'patientId') {
  *   - Professional Caregiver: allowed ONLY when all 5 conditions hold:
  *       1. Active patient access (active/notice-period caregiver relationship + active assignment for patientId).
  *       2. Active Care Circle membership in that patient's Circle.
- *       3. Explicit 'Manage Routines' permission in circle_permissions (Circle-wide or patientId-scoped).
+ *       3. Explicit 'Manage Routines' permission in circle_permissions scoped strictly to patientId.
  *       4. Granted by an authorized non-self actor (never self-granted, never intrinsic from Circle ownership).
  *       5. Membership, relationship, assignment, and permission have not been revoked.
  */
@@ -275,7 +275,7 @@ async function assertRoutineDefinitionAuthority(
          AND pa.is_active = TRUE
          AND p.permission_name = 'Manage Routines'
          AND p.granted_by <> $1
-         AND (p.patient_id IS NULL OR p.patient_id = $2)
+         AND p.patient_id = $2
        LIMIT 1`,
       [user.id, patientId]
     );

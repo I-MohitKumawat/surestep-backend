@@ -58,6 +58,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.authoritativeRoutinesService = exports.AuthoritativeRoutinesService = exports.OCCURRENCE_HORIZON_DAYS = exports.ROUTINE_CATEGORIES = void 0;
+exports.validateAndNormalizeSchedulePattern = validateAndNormalizeSchedulePattern;
+exports.normalizeInstructionsInput = normalizeInstructionsInput;
 exports.normalizeSchedulePattern = normalizeSchedulePattern;
 const config_1 = __importDefault(require("../../db/config"));
 const AppError_1 = require("../../shared/errors/AppError");
@@ -87,8 +89,120 @@ function normalizeTime(value) {
     return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 /**
- * Normalize the persisted schedule shape. Legacy shapes used `type`/`days`
- * or a single `time`; the canonical shape is frequency + times[] + daysOfWeek[].
+ * Strict validator & normalizer for create/update routine mutations.
+ * Rejects malformed or missing times, duplicate times, unsupported frequencies,
+ * and empty weekly weekday lists with 400 VALIDATION_ERROR instead of silently
+ * defaulting to 09:00 or all days.
+ */
+function validateAndNormalizeSchedulePattern(raw) {
+    let input = raw;
+    if (typeof input === 'string') {
+        try {
+            input = JSON.parse(input);
+        }
+        catch {
+            throw new AppError_1.AppError('VALIDATION_ERROR', 'Invalid schedulePattern JSON payload', 400);
+        }
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'schedulePattern must be an object', 400);
+    }
+    const rawFreq = String(input.frequency ?? input.type ?? 'DAILY').trim().toUpperCase();
+    if (rawFreq !== 'DAILY' && rawFreq !== 'WEEKLY') {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'Schedule frequency must be DAILY or WEEKLY', 400);
+    }
+    const frequency = rawFreq;
+    let candidateTimes;
+    if (Array.isArray(input.times)) {
+        candidateTimes = input.times;
+    }
+    else if (Array.isArray(input.execution_times)) {
+        candidateTimes = input.execution_times.map((entry) => typeof entry === 'string' ? entry : entry?.scheduled_time);
+    }
+    else if (input.time !== undefined) {
+        candidateTimes = [input.time];
+    }
+    else {
+        candidateTimes = [];
+    }
+    if (candidateTimes.length === 0) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'At least one scheduled time in HH:MM format is required', 400);
+    }
+    if (candidateTimes.length > MAX_TIMES_PER_DAY) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', `A routine can have at most ${MAX_TIMES_PER_DAY} times per day`, 400);
+    }
+    const normalizedList = [];
+    for (const candidate of candidateTimes) {
+        const normalized = normalizeTime(candidate);
+        if (!normalized) {
+            throw new AppError_1.AppError('VALIDATION_ERROR', 'Invalid scheduled time. Use 24-hour HH:MM format (00:00-23:59).', 400);
+        }
+        normalizedList.push(normalized);
+    }
+    const uniqueTimes = Array.from(new Set(normalizedList)).sort();
+    if (uniqueTimes.length !== normalizedList.length) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'Duplicate scheduled times are not allowed', 400);
+    }
+    let daysOfWeek = [];
+    if (frequency === 'WEEKLY') {
+        const rawDays = Array.isArray(input.daysOfWeek)
+            ? input.daysOfWeek
+            : Array.isArray(input.days)
+                ? input.days
+                : [];
+        if (rawDays.length === 0) {
+            throw new AppError_1.AppError('VALIDATION_ERROR', 'Weekly routines require at least one selected day of the week', 400);
+        }
+        const parsedDays = [];
+        for (const day of rawDays) {
+            const n = Number(day);
+            if (!Number.isInteger(n) || n < 0 || n > 6) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', 'Weekly daysOfWeek entries must be integers from 0 (Sun) to 6 (Sat)', 400);
+            }
+            parsedDays.push(n);
+        }
+        daysOfWeek = Array.from(new Set(parsedDays)).sort((a, b) => a - b);
+    }
+    return {
+        frequency,
+        time: uniqueTimes[0],
+        times: uniqueTimes,
+        daysOfWeek,
+    };
+}
+function normalizeInstructionsInput(raw) {
+    if (raw === undefined || raw === null)
+        return null;
+    if (!Array.isArray(raw)) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'instructions must be an array of steps', 400);
+    }
+    return raw.map((entry, idx) => {
+        const title = typeof entry?.title === 'string' ? entry.title.trim() : '';
+        if (!title) {
+            throw new AppError_1.AppError('VALIDATION_ERROR', `Instruction step ${idx + 1} requires non-empty title text`, 400);
+        }
+        const description = typeof entry?.description === 'string' && entry.description.trim().length > 0
+            ? entry.description.trim()
+            : undefined;
+        const rawPhoto = entry?.photoUrl ?? entry?.photo_url ?? null;
+        if (typeof rawPhoto === 'string' && rawPhoto.trim().length > 0) {
+            const trimmedPhoto = rawPhoto.trim();
+            if (trimmedPhoto.startsWith('file://') ||
+                trimmedPhoto.startsWith('content://') ||
+                trimmedPhoto.startsWith('data:')) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', 'Local device URIs and inline base64 images cannot be persisted as routine photos', 400);
+            }
+        }
+        return {
+            id: typeof entry?.id === 'string' && entry.id.trim() ? entry.id.trim() : `step_${idx + 1}`,
+            title,
+            ...(description ? { description } : {}),
+            ...(typeof rawPhoto === 'string' && rawPhoto.trim() ? { photoUrl: rawPhoto.trim() } : {}),
+        };
+    });
+}
+/**
+ * Legacy-compatible read/materialization normalizer for existing stored rows.
  */
 function normalizeSchedulePattern(raw) {
     let input = raw;
@@ -139,6 +253,17 @@ function normalizeSchedulePattern(raw) {
     };
 }
 class AuthoritativeRoutinesService {
+    async notifyRoutineDefinitionChanged(patientId, routineId, action) {
+        try {
+            const { io } = await Promise.resolve().then(() => __importStar(require('../../server')));
+            const payload = { patientId, routineId, action };
+            io.to(`patient:${patientId}`).emit('routine:definition:updated', payload);
+            io.to(`patient:${patientId}`).emit('routine:update', payload);
+        }
+        catch (_) {
+            // Socket fan-out is best-effort; definition mutation is already durable.
+        }
+    }
     /**
      * 1. Create a Routine Definition and materialize its occurrence horizon.
      */
@@ -149,24 +274,29 @@ class AuthoritativeRoutinesService {
         if (!exports.ROUTINE_CATEGORIES.includes(input.category)) {
             throw new AppError_1.AppError('VALIDATION_ERROR', `Category must be one of: ${exports.ROUTINE_CATEGORIES.join(', ')}`, 400);
         }
-        const pattern = normalizeSchedulePattern(input.schedulePattern ?? { frequency: 'DAILY', time: DEFAULT_TIME });
+        const pattern = validateAndNormalizeSchedulePattern(input.schedulePattern);
+        const instructions = normalizeInstructionsInput(input.instructions);
+        const notes = typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null;
         const client = await config_1.default.connect();
         try {
             await client.query('BEGIN');
             const res = await client.query(`INSERT INTO routine_definitions (
-           patient_id, title, category, description, schedule_pattern, is_active, created_by
-         ) VALUES ($1, $2, $3, $4, $5, TRUE, $6)
+           patient_id, title, category, description, instructions, notes, schedule_pattern, is_active, created_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8)
          RETURNING *`, [
                 patientId,
                 input.title.trim(),
                 input.category,
                 input.description || null,
+                instructions ? JSON.stringify(instructions) : null,
+                notes,
                 JSON.stringify(pattern),
                 actorId,
             ]);
             const definition = res.rows[0];
             await this.materializeDefinition(definition, client);
             await client.query('COMMIT');
+            await this.notifyRoutineDefinitionChanged(patientId, definition.id, 'created');
             return definition;
         }
         catch (err) {
@@ -195,21 +325,37 @@ class AuthoritativeRoutinesService {
             const newTitle = input.title !== undefined ? input.title.trim() : current.title;
             const newCategory = input.category !== undefined ? input.category : current.category;
             const newDesc = input.description !== undefined ? input.description : current.description;
+            const newInstructions = input.instructions !== undefined
+                ? normalizeInstructionsInput(input.instructions)
+                : current.instructions;
+            const newNotes = input.notes !== undefined
+                ? (typeof input.notes === 'string' && input.notes.trim() ? input.notes.trim() : null)
+                : current.notes;
             const newActive = input.isActive !== undefined ? input.isActive : current.is_active;
             const newPattern = input.schedulePattern !== undefined
-                ? normalizeSchedulePattern(input.schedulePattern)
+                ? validateAndNormalizeSchedulePattern(input.schedulePattern)
                 : normalizeSchedulePattern(current.schedule_pattern);
             if (newTitle.length < 2) {
                 throw new AppError_1.AppError('VALIDATION_ERROR', 'Title must be at least 2 characters long', 400);
             }
-            if (!exports.ROUTINE_CATEGORIES.includes(newCategory)) {
+            if (input.category !== undefined && !exports.ROUTINE_CATEGORIES.includes(newCategory)) {
                 throw new AppError_1.AppError('VALIDATION_ERROR', `Category must be one of: ${exports.ROUTINE_CATEGORIES.join(', ')}`, 400);
             }
             const res = await client.query(`UPDATE routine_definitions
-         SET title = $1, category = $2, description = $3, schedule_pattern = $4,
-             is_active = $5, updated_at = NOW()
-         WHERE id = $6 AND patient_id = $7
-         RETURNING *`, [newTitle, newCategory, newDesc, JSON.stringify(newPattern), newActive, routineId, patientId]);
+         SET title = $1, category = $2, description = $3, instructions = $4, notes = $5,
+             schedule_pattern = $6, is_active = $7, updated_at = NOW()
+         WHERE id = $8 AND patient_id = $9
+         RETURNING *`, [
+                newTitle,
+                newCategory,
+                newDesc,
+                newInstructions ? JSON.stringify(newInstructions) : null,
+                newNotes,
+                JSON.stringify(newPattern),
+                newActive,
+                routineId,
+                patientId,
+            ]);
             await client.query(`UPDATE routine_occurrences
          SET status = 'CANCELLED'
          WHERE routine_id = $1
@@ -220,6 +366,7 @@ class AuthoritativeRoutinesService {
                 await this.materializeDefinition(definition, client);
             }
             await client.query('COMMIT');
+            await this.notifyRoutineDefinitionChanged(patientId, definition.id, 'updated');
             return definition;
         }
         catch (err) {
@@ -273,6 +420,7 @@ class AuthoritativeRoutinesService {
            AND status = 'SCHEDULED'
            AND scheduled_date >= CURRENT_DATE`, [routineId]);
             await client.query('COMMIT');
+            await this.notifyRoutineDefinitionChanged(patientId, routineId, 'deleted');
             return res.rows[0];
         }
         catch (err) {
@@ -289,7 +437,7 @@ class AuthoritativeRoutinesService {
     async listOccurrences(patientId, date) {
         await this.materializePatient(patientId);
         await this.sweepOccurrenceStates(patientId);
-        const res = await config_1.default.query(`SELECT o.*, d.title, d.category, d.description,
+        const res = await config_1.default.query(`SELECT o.*, d.title, d.category, d.description, d.instructions, d.notes,
               c.completed_by, c.completion_source, c.notes as completion_notes,
               c.completed_at as signed_off_at
        FROM routine_occurrences o

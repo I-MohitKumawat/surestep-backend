@@ -26,16 +26,26 @@ export interface RoutineSchedulePatternInput {
     times?: string[];
     daysOfWeek?: Array<number | string>;
 }
+export interface RoutineInstructionInput {
+    id: string;
+    title: string;
+    description?: string;
+    photoUrl?: string | null;
+}
 export interface CreateRoutineDefinitionInput {
     title: string;
     category: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
     description?: string | null;
+    instructions?: RoutineInstructionInput[] | null;
+    notes?: string | null;
     schedulePattern?: RoutineSchedulePatternInput;
 }
 export interface UpdateRoutineDefinitionInput {
     title?: string;
     category?: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
     description?: string | null;
+    instructions?: RoutineInstructionInput[] | null;
+    notes?: string | null;
     schedulePattern?: RoutineSchedulePatternInput;
     isActive?: boolean;
 }
@@ -49,11 +59,19 @@ export declare const ROUTINE_CATEGORIES: readonly ["MEDICATION", "MEAL", "EXERCI
 /** Number of days, including today, for which occurrences are generated. */
 export declare const OCCURRENCE_HORIZON_DAYS = 14;
 /**
- * Normalize the persisted schedule shape. Legacy shapes used `type`/`days`
- * or a single `time`; the canonical shape is frequency + times[] + daysOfWeek[].
+ * Strict validator & normalizer for create/update routine mutations.
+ * Rejects malformed or missing times, duplicate times, unsupported frequencies,
+ * and empty weekly weekday lists with 400 VALIDATION_ERROR instead of silently
+ * defaulting to 09:00 or all days.
+ */
+export declare function validateAndNormalizeSchedulePattern(raw: unknown): NormalizedSchedulePattern;
+export declare function normalizeInstructionsInput(raw: unknown): RoutineInstructionInput[] | null;
+/**
+ * Legacy-compatible read/materialization normalizer for existing stored rows.
  */
 export declare function normalizeSchedulePattern(raw: unknown): NormalizedSchedulePattern;
 export declare class AuthoritativeRoutinesService {
+    private notifyRoutineDefinitionChanged;
     /**
      * 1. Create a Routine Definition and materialize its occurrence horizon.
      */

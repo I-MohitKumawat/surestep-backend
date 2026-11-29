@@ -8,8 +8,6 @@ export type UserRole = 'PATIENT' | 'CAREGIVER' | 'FAMILY';
 export type RelationshipType = 'CAREGIVER' | 'GUARDIAN' | 'FAMILY_CLOSE' | 'FAMILY_EXTENDED' | 'DOCTOR';
 export type RelationshipStatus = 'PENDING' | 'CONFIRMED' | 'SUSPENDED' | 'ENDED';
 
-export type TaskStatus = 'PENDING' | 'DONE' | 'MISSED' | 'UNSURE' | 'SKIPPED';
-export type RecurrenceType = 'NONE' | 'DAILY' | 'WEEKLY' | 'CUSTOM';
 
 export type LocationSource = 'PHONE' | 'WEARABLE' | 'GLASS' | 'MANUAL';
 export type ZoneType = 'HOME' | 'CLINIC' | 'PARK' | 'PHARMACY' | 'TEMPLE' | 'MARKET' | 'CUSTOM';
@@ -150,31 +148,6 @@ export interface PatientRelationship {
   confirmed_at?: string;
   ended_at?: string;
   notes?: string;
-  created_at: string;
-}
-
-export interface Task {
-  id: string;
-  patient_id: string;
-  assigned_by: string;
-  template_id?: string;
-  title: string;
-  description?: string;
-  patient_hint?: string;
-  emoji?: string;
-  steps: any[];
-  scheduled_time: string;
-  scheduled_date: string;
-  duration_minutes: number;
-  is_critical: boolean;
-  status: TaskStatus;
-  completed_at?: string;
-  caregiver_note?: string;
-  voice_note_url?: string;
-  recurrence_type: RecurrenceType;
-  recurrence_days?: number[];
-  recurrence_end?: string;
-  parent_task_id?: string;
   created_at: string;
 }
 

@@ -232,6 +232,8 @@ exports.routineDefinitions = (0, pg_core_1.pgTable)('routine_definitions', {
     title: (0, pg_core_1.varchar)('title', { length: 150 }).notNull(),
     category: (0, pg_core_1.varchar)('category', { length: 30 }).notNull(),
     description: (0, pg_core_1.text)('description'),
+    instructions: (0, pg_core_1.jsonb)('instructions'),
+    notes: (0, pg_core_1.text)('notes'),
     schedulePattern: (0, pg_core_1.jsonb)('schedule_pattern').notNull().default({}),
     isActive: (0, pg_core_1.boolean)('is_active').notNull().default(true),
     createdBy: (0, pg_core_1.uuid)('created_by').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),

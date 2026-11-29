@@ -24,7 +24,8 @@ async function updateDefinition(req, res) {
     (0, response_1.ok)(res, { routine: definition });
 }
 async function getDefinitions(req, res) {
-    const routines = await authoritative_routines_service_1.authoritativeRoutinesService.getDefinitions(req.params.patientId);
+    const includeInactive = req.query.includeInactive === 'true';
+    const routines = await authoritative_routines_service_1.authoritativeRoutinesService.getDefinitions(req.params.patientId, !includeInactive);
     (0, response_1.ok)(res, { routines });
 }
 async function getDefinitionById(req, res) {

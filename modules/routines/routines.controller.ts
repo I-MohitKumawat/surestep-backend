@@ -29,7 +29,11 @@ export async function updateDefinition(req: Request, res: Response) {
 }
 
 export async function getDefinitions(req: Request, res: Response) {
-  const routines = await authoritativeRoutinesService.getDefinitions(req.params.patientId);
+  const includeInactive = req.query.includeInactive === 'true';
+  const routines = await authoritativeRoutinesService.getDefinitions(
+    req.params.patientId,
+    !includeInactive,
+  );
   ok(res, { routines });
 }
 
