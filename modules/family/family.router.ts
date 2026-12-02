@@ -219,6 +219,10 @@ router.patch('/profile',
           `INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`,
           [req.user!.id, ...values],
         );
+        await pool.query(
+          `UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1 AND NULLIF(TRIM(name), '') IS NOT NULL`,
+          [req.user!.id],
+        );
         await syncFamilyPrefsToNotificationSettings(req.user!.id, updates).catch(() => undefined);
         return ok(res, { profile: await fetchJoinedFamilyProfile(req.user!.id) });
       }

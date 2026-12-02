@@ -38,8 +38,8 @@ export async function getMyPatients(caregiverId: string) {
             ) AS monitored_zone_count,
             (
               SELECT COUNT(*)::int
-              FROM safety_alerts sa_open
-              WHERE sa_open.patient_id = pa.patient_id AND sa_open.status <> 'RESOLVED'
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = pa.patient_id AND open_al.status <> 'RESOLVED'
             ) AS open_alerts_count
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id

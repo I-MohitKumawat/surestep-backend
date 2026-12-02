@@ -35,7 +35,7 @@ import memoriesRouter          from './modules/memories/memories.router';
 import path                from 'path';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
-const app = express();
+export const app = express();
 export const httpServer = createServer(app);
 
 // ─── WebSocket Server ─────────────────────────────────────────────────────────
