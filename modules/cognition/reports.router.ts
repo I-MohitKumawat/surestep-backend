@@ -41,11 +41,22 @@ router.get('/family-digest/patient/:patientId',
       occurrences.rows.map((r: any) => [r.status.toLowerCase(), parseInt(r.count)]),
     );
 
+    const rawLastAlert = lastAlert.rows[0] ?? null;
+    let safeLastAlert = rawLastAlert;
+    if (rawLastAlert) {
+      const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+      const [sanitized] = await authoritativeSafetyService.sanitizeAlertsForActor([rawLastAlert], {
+        id: req.user!.id,
+        role: req.user!.role,
+      });
+      safeLastAlert = sanitized ?? null;
+    }
+
     ok(res, {
       digest: {
         patient_state: state.rows[0] ?? null,
         today_tasks: taskSummary,
-        last_alert: lastAlert.rows[0] ?? null,
+        last_alert: safeLastAlert,
         latest_assessment: recentSession.rows[0] ?? null,
       },
     });
@@ -95,8 +106,8 @@ router.get('/caregiver-summary/patient/:patientId',
 // ─── Clinical Export (Doctor) ─────────────────────────────────────────────────
 
 router.get('/clinical-export/patient/:patientId',
-  requireRoles('FAMILY'), // DOCTOR role maps to FAMILY with relationship_type=DOCTOR
-  requireRelationship('patientId', ['DOCTOR']),
+  requireRoles('FAMILY'),
+  requireRelationship('patientId', ['GUARDIAN']),
   asyncHandler(async (req: Request, res: Response) => {
     const { patientId } = req.params;
 

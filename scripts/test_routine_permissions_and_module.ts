@@ -160,11 +160,11 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
     return { rows: rows.slice(0, 1).map((r) => ({ id: r.id })) };
   }
 
-  // Patient onboarding_source check
-  if (sql.includes("SELECT onboarding_source FROM patient_profiles")) {
+  // Patient onboarding_source / capability check
+  if (sql.includes("FROM patient_profiles") && sql.includes("onboarding_source")) {
     const [patientId] = params;
     const row = state.patientProfiles.get(patientId);
-    return { rows: row ? [{ onboarding_source: row.onboarding_source }] : [] };
+    return { rows: row ? [{ onboarding_source: row.onboarding_source, care_mode: row.onboarding_source === 'FAMILY' ? 'ASSISTED' : 'SELF', can_manage_own_routines: row.onboarding_source !== 'FAMILY' }] : [] };
   }
 
   // Family member routine definition CRUD guard
@@ -257,14 +257,14 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
     return { rows: u ? [{ role: u.role }] : [] };
   }
 
-  if (sql.includes("SELECT p.permission_name FROM circle_permissions p")) {
+  if (sql.includes("SELECT p.permission_name, p.patient_id FROM circle_permissions p") && sql.includes("JOIN care_circle_members m")) {
     const [circleId, actorId] = params;
     const mem = state.circleMembers.find((m) => m.circle_id === circleId && m.user_id === actorId);
     if (!mem) return { rows: [] };
     return {
       rows: state.circlePermissions
         .filter((p) => p.member_id === mem.id)
-        .map((p) => ({ permission_name: p.permission_name })),
+        .map((p) => ({ permission_name: p.permission_name, patient_id: p.patient_id ?? null })),
     };
   }
 
@@ -334,12 +334,15 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
     return { rows: removed.map((r) => ({ id: r.id })) };
   }
 
-  if (sql === "SELECT permission_name FROM circle_permissions WHERE member_id = $1") {
+  if (
+    sql === "SELECT permission_name FROM circle_permissions WHERE member_id = $1" ||
+    sql === "SELECT permission_name, patient_id FROM circle_permissions WHERE member_id = $1"
+  ) {
     const [memberId] = params;
     return {
       rows: state.circlePermissions
         .filter((p) => p.member_id === memberId)
-        .map((p) => ({ permission_name: p.permission_name })),
+        .map((p) => ({ permission_name: p.permission_name, patient_id: p.patient_id ?? null })),
     };
   }
 

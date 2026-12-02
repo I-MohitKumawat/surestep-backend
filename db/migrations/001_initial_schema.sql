@@ -5,8 +5,12 @@
 -- Run once on a fresh database. Idempotent via IF NOT EXISTS guards.
 -- =============================================================================
 
--- Enable UUID generation
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+-- Enable UUID generation (PG 13+ provides gen_random_uuid() natively; install pgcrypto when available)
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pgcrypto') THEN
+    CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+  END IF;
+END $$;
 
 -- =============================================================================
 -- ENUMS

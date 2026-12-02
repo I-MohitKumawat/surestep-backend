@@ -303,15 +303,22 @@ async function assertRoutineDefinitionAuthority(
     }
 
     const profileRes = await pool.query(
-      `SELECT onboarding_source FROM patient_profiles WHERE user_id = $1`,
+      `SELECT onboarding_source, care_mode, can_manage_own_routines
+       FROM patient_profiles
+       WHERE user_id = $1`,
       [user.id]
     );
-    const onboardingSource = profileRes.rows[0]?.onboarding_source;
+    const profile = profileRes.rows[0];
+    const canManageOwnRoutines = profile
+      ? (profile.can_manage_own_routines !== undefined && profile.can_manage_own_routines !== null
+          ? Boolean(profile.can_manage_own_routines)
+          : profile.onboarding_source !== 'FAMILY')
+      : false;
 
-    if (onboardingSource === 'FAMILY') {
+    if (!canManageOwnRoutines) {
       throw new AppError(
         'ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN',
-        'Assisted patients cannot manage routine configurations. Routines must be administered by family care circle members.',
+        'Routine configuration is currently managed by your care circle. You can still view and complete your daily routines.',
         403
       );
     }
@@ -570,8 +577,9 @@ export function requirePatientMemoryManagementAuthority(patientIdParam = 'patien
         throw new AppError('UNAUTHORIZED', 'Authentication and Patient context required', 401);
       }
 
-      // Memory management is delegated Circle authority; Patient accounts never hold it.
-      if (user.role === 'PATIENT') {
+      // Memory management is delegated Care Circle family authority;
+      // Patient and Caregiver accounts never hold memory management authority.
+      if (user.role === 'PATIENT' || user.role === 'CAREGIVER') {
         throw new AppError(
           'MEMORY_MANAGEMENT_FORBIDDEN',
           'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories',
@@ -622,6 +630,36 @@ export function requirePatientMemoryManagementAuthority(patientIdParam = 'patien
         'MEMORY_MANAGEMENT_FORBIDDEN',
         'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories',
         403
+      );
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+/**
+ * Voluntary patient activity recording guard.
+ * Both self-managed and assisted patients sign in as PATIENT with user.id === patientId.
+ * Family members, caregivers, and other patients cannot fabricate attempts on a patient's behalf.
+ */
+export function requirePatientActivityOwner(patientIdParam = 'patientId') {
+  return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const patientId = req.params[patientIdParam] || req.body?.[patientIdParam];
+      const user = req.user;
+
+      if (!patientId || !user) {
+        throw new AppError('UNAUTHORIZED', 'Authentication and Patient context required', 401);
+      }
+
+      if (user.role === 'PATIENT' && user.id === patientId) {
+        return next();
+      }
+
+      throw new AppError(
+        'NOT_AUTHORIZED_FOR_PATIENT',
+        'Only the signed-in Patient may record their own voluntary activity attempts',
+        403,
       );
     } catch (err) {
       next(err);

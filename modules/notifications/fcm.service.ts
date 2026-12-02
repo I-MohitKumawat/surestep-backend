@@ -40,11 +40,34 @@ async function getDeviceTokens(userId: string): Promise<string[]> {
 
 // ─── Core send function ───────────────────────────────────────────────────────
 
+const SENSITIVE_PUSH_KEYS = new Set([
+  'lat',
+  'lng',
+  'latitude',
+  'longitude',
+  'trigger_lat',
+  'trigger_lng',
+  'last_known_lat',
+  'last_known_lng',
+  'coords',
+]);
+
+function sanitizePushData(data?: Record<string, string>): Record<string, string> | undefined {
+  if (!data) return undefined;
+  const clean: Record<string, string> = {};
+  for (const [key, val] of Object.entries(data)) {
+    if (SENSITIVE_PUSH_KEYS.has(key.toLowerCase())) continue;
+    clean[key] = val;
+  }
+  return clean;
+}
+
 /**
  * Send a push notification to a single user (all their registered devices).
  * Silently ignores invalid / unregistered tokens.
  */
 export async function sendToUser(userId: string, payload: FcmPayload): Promise<void> {
+  const safeData = sanitizePushData(payload.data);
   const tokens = await getDeviceTokens(userId);
   if (!tokens.length) return;
 
@@ -53,12 +76,12 @@ export async function sendToUser(userId: string, payload: FcmPayload): Promise<v
 
   // 1. Deliver to Expo devices via Expo Push Service
   if (expoTokens.length > 0) {
-    const isCritical = payload.data?.priority === 'HIGH' || payload.data?.notification_type === 'SOS';
+    const isCritical = safeData?.priority === 'HIGH' || safeData?.notification_type === 'SOS';
     const expoMessages: ExpoPushMessage[] = expoTokens.map((to) => ({
       to,
       title: payload.title,
       body: payload.body,
-      data: payload.data,
+      data: safeData,
       sound: 'default',
       priority: isCritical ? 'high' : 'normal',
       channelId: isCritical ? 'alerts' : 'default',
@@ -77,7 +100,7 @@ export async function sendToUser(userId: string, payload: FcmPayload): Promise<v
         body:  payload.body,
       },
       data: {
-        ...payload.data,
+        ...safeData,
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
       },
       android: {
@@ -150,22 +173,27 @@ export async function sendToCareCircle(
   // Fetch Care Circle Owner, active members, and assigned caregivers with notification preferences
   const result = await pool.query(
     `SELECT c.owner_id as related_user_id, 'OWNER' as role_in_circle,
-            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos
+            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos,
+            ns.critical_alert_pref
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
      LEFT JOIN family_profiles fp ON fp.user_id = c.owner_id
+     LEFT JOIN notification_settings ns ON ns.user_id = c.owner_id
      WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
      UNION
      SELECT ccm.user_id as related_user_id, ccm.role_in_circle,
-            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos
+            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos,
+            ns.critical_alert_pref
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
      JOIN care_circle_members ccm ON ccm.circle_id = c.id
      LEFT JOIN family_profiles fp ON fp.user_id = ccm.user_id
+     LEFT JOIN notification_settings ns ON ns.user_id = ccm.user_id
      WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
      UNION
      SELECT cr.caregiver_id as related_user_id, 'CAREGIVER' as role_in_circle,
-            TRUE as notify_on_breach, TRUE as notify_on_missed_critical, TRUE as notify_on_sos
+            TRUE as notify_on_breach, TRUE as notify_on_missed_critical, TRUE as notify_on_sos,
+            'ALL' as critical_alert_pref
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles c ON cr.circle_id = c.id
@@ -185,13 +213,17 @@ export async function sendToCareCircle(
       continue;
     }
 
+    const critPref = row.critical_alert_pref as string | undefined;
+    const allowSos = critPref ? critPref !== 'NONE' : row.notify_on_sos !== false;
+    const allowBreach = critPref ? critPref === 'ALL' : row.notify_on_breach !== false;
+
     switch (eventType) {
       case 'SOS_TRIGGERED':
-        if (row.notify_on_sos !== false) recipients.push(row.related_user_id);
+        if (allowSos) recipients.push(row.related_user_id);
         break;
       case 'ZONE_EXIT':
       case 'APPROACHING_BOUNDARY':
-        if (row.notify_on_breach !== false) recipients.push(row.related_user_id);
+        if (allowBreach) recipients.push(row.related_user_id);
         break;
       case 'TASK_MISSED_CRITICAL':
         if (row.notify_on_missed_critical !== false) recipients.push(row.related_user_id);
@@ -208,13 +240,24 @@ export async function sendToCareCircle(
   if (!recipients.length) return;
 
   const { createInAppNotification } = await import('./notification.service');
+  const data = payload.data || {};
+  const notificationType = eventType === 'SOS_TRIGGERED'
+    ? 'SOS'
+    : eventType === 'ZONE_EXIT'
+      ? 'ZONE_BREACH'
+      : eventType;
+  const priority = eventType === 'SOS_TRIGGERED' || eventType === 'ZONE_EXIT' ? 'HIGH' : 'MEDIUM';
   await Promise.allSettled(
     recipients.map((userId) =>
       createInAppNotification({
         userId,
+        patientId,
+        alertId: data.alertId || undefined,
+        notificationType,
+        priority,
         title: payload.title,
         body: payload.body,
-        payload: payload.data || {},
+        payload: data,
       })
     )
   );

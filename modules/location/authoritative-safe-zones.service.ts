@@ -54,11 +54,18 @@ export class AuthoritativeSafeZonesService {
       throw new AppError('VALIDATION_ERROR', 'Safe zone name must be at least 2 characters', 400);
     }
 
-    if (dto.radiusMeters < 50 || dto.radiusMeters > 10000) {
+    if (!Number.isFinite(dto.radiusMeters) || dto.radiusMeters < 50 || dto.radiusMeters > 10000) {
       throw new AppError('VALIDATION_ERROR', 'Radius must be between 50 and 10,000 meters', 400);
     }
 
-    if (dto.centerLat < -90 || dto.centerLat > 90 || dto.centerLng < -180 || dto.centerLng > 180) {
+    if (
+      !Number.isFinite(dto.centerLat) ||
+      !Number.isFinite(dto.centerLng) ||
+      dto.centerLat < -90 ||
+      dto.centerLat > 90 ||
+      dto.centerLng < -180 ||
+      dto.centerLng > 180
+    ) {
       throw new AppError('VALIDATION_ERROR', 'Invalid latitude or longitude coordinates', 400);
     }
 
@@ -152,15 +159,22 @@ export class AuthoritativeSafeZonesService {
       }
 
       const name = dto.name !== undefined ? dto.name.trim() : zone.name;
-      const lat = dto.centerLat !== undefined ? dto.centerLat : zone.center_lat;
-      const lng = dto.centerLng !== undefined ? dto.centerLng : zone.center_lng;
-      const radius = dto.radiusMeters !== undefined ? dto.radiusMeters : zone.radius_meters;
+      const lat = dto.centerLat !== undefined ? Number(dto.centerLat) : Number(zone.center_lat);
+      const lng = dto.centerLng !== undefined ? Number(dto.centerLng) : Number(zone.center_lng);
+      const prevRadius = Number(zone.radius_meters);
+      const radius = dto.radiusMeters !== undefined ? Number(dto.radiusMeters) : prevRadius;
       const active = dto.isActive !== undefined ? dto.isActive : zone.is_active;
 
       if (name.length < 2) {
         throw new AppError('VALIDATION_ERROR', 'Safe zone name must be at least 2 characters', 400);
       }
-      if (radius < 50 || radius > 10000) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid latitude or longitude coordinates', 400);
+      }
+      if (
+        !Number.isFinite(radius) ||
+        (dto.radiusMeters !== undefined && dto.radiusMeters !== prevRadius && (radius < 50 || radius > 10000))
+      ) {
         throw new AppError('VALIDATION_ERROR', 'Radius must be between 50 and 10,000 meters', 400);
       }
 
@@ -303,7 +317,19 @@ export class AuthoritativeSafeZonesService {
    *   - Normal monitoring resumes when fresh telemetry arrives.
    */
   async ingestLocationObservation(patientId: string, dto: LocationObservationDTO) {
+    if (
+      !Number.isFinite(dto.lat) ||
+      !Number.isFinite(dto.lng) ||
+      Math.abs(dto.lat) > 90 ||
+      Math.abs(dto.lng) > 180
+    ) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid latitude or longitude coordinates', 400);
+    }
+
     const recordedAt = new Date(dto.recordedAt);
+    if (Number.isNaN(recordedAt.getTime())) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid recordedAt timestamp', 400);
+    }
     const now = Date.now();
     const freshness = computeLocationFreshness(recordedAt, dto.accuracyMeters, now);
     const freshnessTier = freshness.freshness_tier;
@@ -330,7 +356,7 @@ export class AuthoritativeSafeZonesService {
     const observation = insertRes.rows[0];
 
     // 3. Safe Zone Evaluation
-    // INVARIANT: SureStep must NOT generate a Safe Zone breach alert from stale or offline data
+    // INVARIANT: SureStep must NOT generate a Safe Zone breach alert from stale, future, or out-of-order data
     if (freshnessTier !== 'CURRENT') {
       return {
         observation,
@@ -338,6 +364,21 @@ export class AuthoritativeSafeZonesService {
         monitoringActive: false,
         breachAlertGenerated: false,
         reason: `Observation age (${ageMinutes.toFixed(1)}m) or accuracy (${dto.accuracyMeters}m) exceeds freshness threshold. Retrospective breach evaluation suppressed.`,
+      };
+    }
+
+    const stateRes = await pool.query(
+      `SELECT last_ping_at FROM patient_states WHERE patient_id = $1 LIMIT 1`,
+      [patientId]
+    );
+    const prevPingAt = stateRes.rows[0]?.last_ping_at ? new Date(stateRes.rows[0].last_ping_at).getTime() : NaN;
+    if (Number.isFinite(prevPingAt) && recordedAt.getTime() < prevPingAt) {
+      return {
+        observation,
+        freshnessTier,
+        monitoringActive: false,
+        breachAlertGenerated: false,
+        reason: 'Out-of-order observation predates latest patient location. Retrospective breach evaluation suppressed.',
       };
     }
 

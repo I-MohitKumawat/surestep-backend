@@ -49,9 +49,18 @@ router.post('/sos/patient/:patientId',
       throw new AppError('ROLE_NOT_PERMITTED', 'Patients can only trigger SOS for themselves', 403);
     }
 
-    const state = await pool.query('SELECT last_known_lat, last_known_lng FROM patient_states WHERE patient_id = $1', [patientId]);
-    const lat = state.rows[0]?.last_known_lat ?? 0;
-    const lng = state.rows[0]?.last_known_lng ?? 0;
+    const state = await pool.query(
+      `SELECT ps.last_known_lat, ps.last_known_lng, pp.location_sharing_enabled
+       FROM patient_states ps
+       LEFT JOIN patient_profiles pp ON pp.user_id = ps.patient_id
+       WHERE ps.patient_id = $1`,
+      [patientId]
+    );
+    const sharingEnabled = state.rows[0]?.location_sharing_enabled !== false;
+    const rawLat = state.rows[0]?.last_known_lat;
+    const rawLng = state.rows[0]?.last_known_lng;
+    const lat = sharingEnabled && rawLat != null && Number.isFinite(Number(rawLat)) ? Number(rawLat) : undefined;
+    const lng = sharingEnabled && rawLng != null && Number.isFinite(Number(rawLng)) ? Number(rawLng) : undefined;
 
     const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
     const alert = await authoritativeSafetyService.triggerSOS(patientId, lat, lng);
@@ -73,6 +82,7 @@ router.get('/patient/:patientId',
              u.name AS patient_name,
              c.name AS circle_name,
              sz.name AS safe_zone_name,
+             sz.name AS zone_name,
              u_res.name AS resolved_by_name
       FROM safety_alerts sa
       JOIN users u ON u.id = sa.patient_id
@@ -87,12 +97,18 @@ router.get('/patient/:patientId',
     if (status) { query += ` AND sa.status = $${i++}`; params.push(status); }
     if (cursor) { query += ` AND sa.triggered_at < $${i++}`; params.push(cursor); }
 
+    const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
     query += ` ORDER BY sa.triggered_at DESC LIMIT $${i}`;
-    params.push(parseInt(limit) + 1);
+    params.push(parsedLimit + 1);
 
     const result = await pool.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const alerts = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
+    const has_more = result.rows.length > parsedLimit;
+    const rawAlerts = has_more ? result.rows.slice(0, parsedLimit) : result.rows;
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alerts = await authoritativeSafetyService.sanitizeAlertsForActor(rawAlerts, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
 
     ok(res, { alerts, has_more, next_cursor: has_more ? alerts[alerts.length - 1].triggered_at : null });
   }),
@@ -187,20 +203,35 @@ router.get('/caregiver/feed',
       params.push(cursor);
     }
 
+    const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 30, 1), 100);
     query += ` GROUP BY sa.id, u.name, u_res.name
                ORDER BY sa.triggered_at DESC LIMIT $${params.length + 1}`;
-    params.push(parseInt(limit) + 1);
+    params.push(parsedLimit + 1);
 
     const result = await pool.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const alerts = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
+    const has_more = result.rows.length > parsedLimit;
+    const rawAlerts = has_more ? result.rows.slice(0, parsedLimit) : result.rows;
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alerts = await authoritativeSafetyService.sanitizeAlertsForActor(rawAlerts, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
 
     ok(res, { alerts, has_more, next_cursor: has_more ? alerts[alerts.length - 1].triggered_at : null });
   }),
 );
 
 // ─── Notification Settings Imports ─────────────────────────────────────────────
-import { getOrCreateNotificationSettings, updateNotificationSettings } from './notification.service';
+import {
+  createInAppNotification,
+  getNotificationDetailForUser,
+  getNotificationHistoryPage,
+  getOrCreateNotificationSettings,
+  getUnreadNotificationCount,
+  markAllNotificationsReadForUser,
+  markNotificationReadForUser,
+  updateNotificationSettings,
+} from './notification.service';
 
 // ─── Notification Settings Endpoints ──────────────────────────────────────────
 
@@ -228,56 +259,80 @@ const deprecatedRemindersHandler = (_req: any, _res: any, next: any) => {
 router.all('/reminders', deprecatedRemindersHandler);
 router.all('/reminders/*', deprecatedRemindersHandler);
 
-// ─── Notification History Endpoints ──────────────────────────────────────────
+// ─── Permission-Scoped User-Facing Activity Alias ─────────────────────────────
+
+router.get('/activity',
+  asyncHandler(async (req: Request, res: Response) => {
+    const { activityService } = await import('../activity/activity.service');
+    const patientId = typeof req.query.patientId === 'string' ? req.query.patientId : undefined;
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.toUpperCase() : undefined;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : undefined;
+    const validCategories = new Set(['SAFETY', 'ROUTINE', 'CIRCLE', 'RELATIONSHIP']);
+    if (rawCat && !validCategories.has(rawCat)) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid activity category', 400);
+    }
+    const result = await activityService.getActivityFeed(
+      { id: req.user!.id, role: req.user!.role },
+      { patientId, category: rawCat as any, cursor, limit },
+    );
+    ok(res, result);
+  }),
+);
+
+// ─── Notification History & Authoritative Read-State Endpoints ────────────────
+
+router.get('/unread-count',
+  asyncHandler(async (req: Request, res: Response) => {
+    const unread_count = await getUnreadNotificationCount(req.user!.id);
+    ok(res, { unread_count });
+  }),
+);
 
 router.get('/history',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    const result = await pool.query(
-      `SELECT * FROM notification_logs
-       WHERE user_id = $1
-       ORDER BY created_at DESC
-       LIMIT 50`,
-      [userId]
-    );
-    ok(res, { notifications: result.rows });
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : undefined;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    const page = await getNotificationHistoryPage(req.user!.id, req.user!.role, { limit, cursor });
+    ok(res, page);
+  }),
+);
+
+router.get('/notifications/:id',
+  asyncHandler(async (req: Request, res: Response) => {
+    const notification = await getNotificationDetailForUser(req.params.id, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, { notification });
   }),
 );
 
 router.post('/:id/read',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    const result = await pool.query(
-      `UPDATE notification_logs
-       SET is_read = TRUE, read_at = NOW(), opened = TRUE, opened_at = NOW()
-       WHERE id = $1 AND user_id = $2
-       RETURNING *`,
-      [req.params.id, userId]
-    );
-    if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Notification not found', 404);
-    ok(res, { notification: result.rows[0] });
+    const result = await markNotificationReadForUser(req.params.id, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, result);
   }),
 );
 
 router.post('/read-all',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    await pool.query(
-      `UPDATE notification_logs
-       SET is_read = TRUE, read_at = NOW(), opened = TRUE, opened_at = NOW()
-       WHERE user_id = $1 AND is_read = FALSE`,
-      [userId]
-    );
-    ok(res, { success: true });
+    const result = await markAllNotificationsReadForUser(req.user!.id);
+    ok(res, { success: true, ...result });
   }),
 );
 
-// ─── Test / Validation Endpoints (Dev) ────────────────────────────────────────
+// ─── Test / Validation Endpoints (Non-Production Only) ────────────────────────
 
-/** POST /alerts/test/notification — create a test notification for the caller. */
+/** POST /alerts/test/notification — create a test notification for the caller in dev/test only. */
 router.post('/test/notification',
   asyncHandler(async (req: Request, res: Response) => {
-    const { createInAppNotification } = await import('./notification.service');
+    if (process.env.NODE_ENV === 'production') {
+      throw new AppError('FORBIDDEN', 'Notification test endpoint is disabled in production', 403);
+    }
     const notification = await createInAppNotification({
       userId:           req.user!.id,
       notificationType: 'TEST_NOTIFICATION',
@@ -285,8 +340,20 @@ router.post('/test/notification',
       title:            '🔔 Test Notification',
       body:             `This is a test notification triggered at ${new Date().toLocaleTimeString()}.`,
       payload:          { isTest: true, triggeredAt: new Date().toISOString() },
+      isTest:           true,
     });
     created(res, { notification });
+  }),
+);
+
+router.get('/:alertId',
+  asyncHandler(async (req: Request, res: Response) => {
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alert = await authoritativeSafetyService.getAlertDetail(req.params.alertId, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, { alert });
   }),
 );
 

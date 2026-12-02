@@ -13,6 +13,11 @@ import Bull from 'bull';
 import pool from '../db/config';
 
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+const JOB_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Kolkata';
+
+function getLocalDateYYYYMMDD(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: JOB_TIMEZONE }).format(date);
+}
 
 const opts = { redis: REDIS_URL };
 
@@ -21,6 +26,8 @@ const opts = { redis: REDIS_URL };
 export const orientationQueue       = new Bull('daily-orientation',   opts);
 export const routineSweepQueue      = new Bull('routine-sweep',       opts);
 export const careRequestExpiryQueue = new Bull('care-request-expiry', opts);
+export const digestDailyQueue       = new Bull('family-digest-daily', opts);
+export const digestWeeklyQueue      = new Bull('family-digest-weekly', opts);
 
 // ─── Processors ───────────────────────────────────────────────────────────────
 
@@ -30,7 +37,7 @@ orientationQueue.process(async (job) => {
   console.log(`[orientation] Processing patient ${patientId}`);
 
   // Check: hasn't had orientation today yet
-  const today = new Date().toISOString().split('T')[0];
+  const today = getLocalDateYYYYMMDD();
   const alreadySent = await pool.query(
     `SELECT id FROM voice_messages
      WHERE patient_id = $1 AND trigger_type = 'SCHEDULED'
@@ -88,6 +95,17 @@ careRequestExpiryQueue.process(async (_job) => {
   }
 });
 
+/** Digest queues: non-clinical daily and weekly family summary updates */
+digestDailyQueue.process(async () => {
+  const { runDigestSweep } = await import('../modules/notifications/notification.service');
+  return runDigestSweep('DAILY');
+});
+
+digestWeeklyQueue.process(async () => {
+  const { runDigestSweep } = await import('../modules/notifications/notification.service');
+  return runDigestSweep('WEEKLY');
+});
+
 // ─── Schedule Jobs ────────────────────────────────────────────────────────────
 
 export async function scheduleJobs() {
@@ -95,6 +113,8 @@ export async function scheduleJobs() {
   await Promise.all([
     routineSweepQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
     careRequestExpiryQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
+    digestDailyQueue.removeRepeatable({ cron: '0 20 * * *', tz: 'Asia/Kolkata' }),
+    digestWeeklyQueue.removeRepeatable({ cron: '0 20 * * 0', tz: 'Asia/Kolkata' }),
   ]).catch(() => {});
 
   // In V1 authoritative architecture: routine occurrence materialization and
@@ -108,9 +128,17 @@ export async function scheduleJobs() {
       repeat: { cron: '*/15 * * * *', tz: 'Asia/Kolkata' },
       jobId: 'routine-sweep-repeat',
     }),
+    digestDailyQueue.add({}, {
+      repeat: { cron: '0 20 * * *', tz: 'Asia/Kolkata' },
+      jobId: 'family-digest-daily-repeat',
+    }),
+    digestWeeklyQueue.add({}, {
+      repeat: { cron: '0 20 * * 0', tz: 'Asia/Kolkata' },
+      jobId: 'family-digest-weekly-repeat',
+    }),
   ]);
 
-  console.log('[Jobs] Canonical background job queues scheduled (routine sweep + care request expiry)');
+  console.log('[Jobs] Canonical background job queues scheduled (routine sweep, care request expiry, daily/weekly digests)');
 }
 
 /**
@@ -119,7 +147,7 @@ export async function scheduleJobs() {
  */
 export async function queueOrientationForPatient(patientId: string) {
   await orientationQueue.add({ patientId }, {
-    jobId: `orientation:${patientId}:${new Date().toISOString().split('T')[0]}`,
+    jobId: `orientation:${patientId}:${getLocalDateYYYYMMDD()}`,
     removeOnComplete: true,
     removeOnFail: false,
   });
@@ -129,3 +157,5 @@ export async function queueOrientationForPatient(patientId: string) {
 orientationQueue.on('failed', (job, err) => console.error(`[orientation:failed] ${job.id}`, err));
 routineSweepQueue.on('failed', (job, err) => console.error(`[routineSweep:failed] ${job.id}`, err));
 careRequestExpiryQueue.on('failed', (job, err) => console.error(`[careRequestExpiry:failed] ${job.id}`, err));
+digestDailyQueue.on('failed', (job, err) => console.error(`[digestDaily:failed] ${job.id}`, err));
+digestWeeklyQueue.on('failed', (job, err) => console.error(`[digestWeekly:failed] ${job.id}`, err));

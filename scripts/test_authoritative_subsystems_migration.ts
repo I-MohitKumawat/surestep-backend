@@ -422,8 +422,8 @@ async function runAuthoritativeSubsystemsSuite() {
 
     assert.strictEqual(result.freshnessTier, 'CURRENT');
     assert.strictEqual(result.breachAlertGenerated, true);
-    assert.strictEqual(result.triggeredAlerts[0]?.alert_type, 'ZONE_BREACH');
-    assert.strictEqual(result.triggeredAlerts[0]?.status, 'TRIGGERED');
+    assert.strictEqual(result.triggeredAlerts?.[0]?.alert_type, 'ZONE_BREACH');
+    assert.strictEqual(result.triggeredAlerts?.[0]?.status, 'TRIGGERED');
   });
 
   // ===========================================================================

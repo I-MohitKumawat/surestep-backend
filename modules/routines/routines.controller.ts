@@ -55,9 +55,18 @@ export async function deleteDefinition(req: Request, res: Response) {
 }
 
 export async function listOccurrences(req: Request, res: Response) {
+  const rawDate = req.query.date;
+  let validatedDate: string | undefined;
+  if (rawDate !== undefined) {
+    const strDate = String(rawDate).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(strDate) || Number.isNaN(Date.parse(`${strDate}T00:00:00Z`))) {
+      throw new AppError('VALIDATION_ERROR', 'Query parameter date must use YYYY-MM-DD format', 400);
+    }
+    validatedDate = strDate;
+  }
   const occurrences = await authoritativeRoutinesService.listOccurrences(
     req.params.patientId,
-    req.query.date as string | undefined,
+    validatedDate,
   );
   ok(res, { occurrences });
 }
@@ -116,7 +125,7 @@ export async function signOffOccurrence(req: Request, res: Response) {
     routineId,
     occurrenceId,
     req.user!,
-    req.body.notes,
+    req.body?.notes,
   );
   ok(res, result);
 }

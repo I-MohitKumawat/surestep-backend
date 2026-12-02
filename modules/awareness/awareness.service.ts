@@ -35,7 +35,26 @@ export async function evaluateAwareness(
   accuracy_m?: number,
   battery_pct?: number,
   network_status?: string,
+  recorded_at?: string,
 ): Promise<void> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return;
+  }
+
+  // Respect current patient location sharing consent before mutating state or emitting coordinates
+  const consentRes = await pool.query(
+    `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+    [patientId],
+  );
+  if (consentRes.rows[0]?.location_sharing_enabled === false) {
+    return;
+  }
+
+  const observationDate = recorded_at ? new Date(recorded_at) : new Date();
+  const obsMs = Number.isNaN(observationDate.getTime()) ? Date.now() : observationDate.getTime();
+  const obsIso = new Date(obsMs).toISOString();
+  const obsFreshness = computeLocationFreshness(obsIso, accuracy_m);
+
   // ─── GPS Confidence Filter (TDD §1.2) ──────────────────────────────────────
   // Low Confidence (> 50m accuracy) pings are recorded but must not trigger alerts or confirm Safe Zone entry
   const isLowConfidence = accuracy_m !== undefined && accuracy_m > 50;
@@ -65,6 +84,10 @@ export async function evaluateAwareness(
     [patientId],
   );
   const prev = current.rows[0];
+  const prevPingMs = prev?.last_ping_at ? new Date(prev.last_ping_at).getTime() : NaN;
+  if (Number.isFinite(prevPingMs) && obsMs < prevPingMs) {
+    return;
+  }
 
   let location_state: string;
   let stationary_since = prev?.stationary_since ?? null;
@@ -145,7 +168,7 @@ export async function evaluateAwareness(
        (patient_id, location_state, safety_state, routine_state, engagement_state,
         last_known_lat, last_known_lng, last_known_zone_id, last_ping_at, stationary_since,
         battery_pct, network_status, computed_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,NOW())
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$12,$9,$10,$11,NOW())
      ON CONFLICT (patient_id) DO UPDATE SET
        location_state   = EXCLUDED.location_state,
        safety_state     = EXCLUDED.safety_state,
@@ -161,7 +184,7 @@ export async function evaluateAwareness(
     [
       patientId, location_state, safety_state, routine_state, engagement_state,
       lat, lng, last_known_zone_id, stationary_since,
-      battery_pct ?? null, network_status ?? null
+      battery_pct ?? null, network_status ?? null, obsIso,
     ],
   );
 
@@ -177,7 +200,7 @@ export async function evaluateAwareness(
   // It may still send informational push messages for approaching boundaries,
   // safe returns, and prolonged stationary states.
 
-  if (!isLowConfidence) {
+  if (!isLowConfidence && obsFreshness.freshness_tier === 'CURRENT') {
     // 7a. ZONE_ENTER — patient returned inside a zone (was previously in BREACH)
     if (safetyEval === 'SAFE' && prevSafetyState && ['BREACH', 'CRITICAL'].includes(prevSafetyState)) {
       // Find the zone the patient is now inside
@@ -236,8 +259,15 @@ export async function evaluateAwareness(
   // ─── 8. WebSocket state:change broadcast ─────────────────────────────────
   // Emit updated state to all caregivers/family watching this patient
   const nowIso = new Date().toISOString();
-  const freshness = computeLocationFreshness(nowIso, accuracy_m);
+  const freshness = computeLocationFreshness(obsIso, accuracy_m);
   try {
+    const latestConsent = await pool.query(
+      `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+      [patientId],
+    );
+    if (latestConsent.rows[0]?.location_sharing_enabled === false) {
+      return;
+    }
     const { io } = await import('../../server');
     io.to(`patient:${patientId}`).emit('state:change', {
       patient_id:           patientId,
@@ -249,7 +279,7 @@ export async function evaluateAwareness(
       last_known_lng:       lng,
       last_known_zone_id,
       current_zone_name:    freshness.freshness_tier === 'CURRENT' ? current_zone_name : null,
-      last_ping_at:         nowIso,
+      last_ping_at:         obsIso,
       location_freshness:    freshness.freshness_tier,
       is_low_confidence:     freshness.is_low_confidence,
       is_boundary_uncertain: boundaryUncertain,

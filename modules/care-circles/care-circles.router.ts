@@ -54,6 +54,12 @@ router.post(
   careCirclesController.redeemInvitation
 );
 
+router.get(
+  '/join-requests/my-pending',
+  authenticate,
+  careCirclesController.getMyPendingJoinRequests
+);
+
 // ─── 3. Specific Circle Operations ────────────────────────────────────────────
 router.get(
   '/:circleId',

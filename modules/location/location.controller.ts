@@ -31,6 +31,15 @@ const ObservationSchema = z.object({
   recorded_at: z.string().datetime().optional(),
 });
 
+async function isPatientLocationSharingEnabled(patientId: string): Promise<boolean> {
+  const res = await pool.query(
+    `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+    [patientId],
+  );
+  const val = res.rows[0]?.location_sharing_enabled;
+  return val === undefined || val === null ? true : Boolean(val);
+}
+
 export async function recordObservation(req: Request, res: Response) {
   // Identity invariant: observations are emitted by the Patient's own device.
   // A caller may never nominate another Patient's UUID.
@@ -51,6 +60,12 @@ export async function recordObservation(req: Request, res: Response) {
     );
   }
 
+  const sharingEnabled = await isPatientLocationSharingEnabled(patientId);
+  if (!sharingEnabled) {
+    ok(res, { skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+    return;
+  }
+
   const body = ObservationSchema.parse(req.body);
   const { authoritativeSafeZonesService } = await import('./authoritative-safe-zones.service');
   const result = await authoritativeSafeZonesService.ingestLocationObservation(patientId, {
@@ -69,6 +84,11 @@ export async function ping(req: Request, res: Response) {
   const data = PingSchema.parse(req.body);
 
   if (req.user!.role === 'PATIENT') {
+    const sharingEnabled = await isPatientLocationSharingEnabled(req.user!.id);
+    if (!sharingEnabled) {
+      ok(res, { skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+      return;
+    }
     const ping = await svc.recordPing(req.user!.id, data);
 
     // Fire authoritative Safe Zone evaluation and awareness asynchronously
@@ -95,6 +115,7 @@ export async function ping(req: Request, res: Response) {
           data.accuracy_m,   // GPS confidence filter
           data.battery_pct,
           data.network_status,
+          data.recorded_at,
         );
       } catch (e) {
         console.error('[Awareness eval error]', e);
@@ -166,6 +187,12 @@ export async function batchSync(req: Request, res: Response) {
   const pings = z.array(PingSchema).max(200).parse(req.body);
 
   if (req.user!.role === 'PATIENT') {
+    const sharingEnabled = await isPatientLocationSharingEnabled(req.user!.id);
+    if (!sharingEnabled) {
+      ok(res, { synced: 0, skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+      return;
+    }
+
     // Sort oldest-first for correct sequential awareness evaluation
     const sorted = [...pings].sort(
       (a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime(),
@@ -190,6 +217,7 @@ export async function batchSync(req: Request, res: Response) {
             last.accuracy_m,
             last.battery_pct,
             last.network_status,
+            last.recorded_at,
           );
         } catch (e) {
           console.error('[Batch awareness eval error]', e);
@@ -265,12 +293,22 @@ export async function batchSync(req: Request, res: Response) {
 }
 
 export async function getCurrentLocation(req: Request, res: Response) {
+  const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
+  if (!sharingEnabled && req.user!.id !== req.params.patientId) {
+    ok(res, { location: null, sharing_enabled: false });
+    return;
+  }
   const location = await svc.getCurrentLocation(req.params.patientId);
-  ok(res, { location });
+  ok(res, { location, sharing_enabled: sharingEnabled });
 }
 
 export async function requestLocationRefresh(req: Request, res: Response) {
   const { patientId } = req.params;
+  const sharingEnabled = await isPatientLocationSharingEnabled(patientId);
+  if (!sharingEnabled) {
+    ok(res, { skipped: true, sharing_enabled: false, message: 'Patient has disabled location sharing' });
+    return;
+  }
 
   // 1. WebSocket trigger
   try {
@@ -287,12 +325,31 @@ export async function requestLocationRefresh(req: Request, res: Response) {
 }
 
 export async function getTrail(req: Request, res: Response) {
+  const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
+  if (!sharingEnabled && req.user!.id !== req.params.patientId) {
+    ok(res, { pings: [], has_more: false, next_cursor: null, sharing_enabled: false });
+    return;
+  }
   const { limit = '100', cursor } = req.query as any;
   const result = await svc.getLocationTrail(req.params.patientId, parseInt(limit), cursor);
-  ok(res, result);
+  ok(res, { ...result, sharing_enabled: sharingEnabled });
 }
 
 export async function getCareCircleMap(req: Request, res: Response) {
+  const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
   const result = await svc.getCareCircleMapLocations(req.params.patientId);
-  ok(res, result);
+  if (!sharingEnabled && req.user!.id !== req.params.patientId && result?.patient) {
+    ok(res, {
+      ...result,
+      sharing_enabled: false,
+      patient: {
+        ...result.patient,
+        lat: null,
+        lng: null,
+        recorded_at: null,
+      },
+    });
+    return;
+  }
+  ok(res, { ...result, sharing_enabled: sharingEnabled });
 }

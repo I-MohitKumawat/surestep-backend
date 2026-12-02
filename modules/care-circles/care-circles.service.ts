@@ -304,6 +304,22 @@ export class CareCirclesService {
       );
       const affectedUserIds = affectedUsersRes.rows.map((r: any) => r.user_id).filter(Boolean);
 
+      const circlePatientsRes = await client.query(
+        `SELECT patient_id FROM patient_circle_associations WHERE circle_id = $1`,
+        [circleId],
+      );
+      for (const row of circlePatientsRes.rows) {
+        if (row.patient_id) {
+          await this.restoreCapabilitiesOnCircleExit(
+            client,
+            circleId,
+            row.patient_id,
+            actorId,
+            'CIRCLE_TERMINATED',
+          );
+        }
+      }
+
       await client.query('COMMIT');
 
       // Every participant loses Circle-derived rooms and Patient access immediately.
@@ -350,6 +366,63 @@ export class CareCirclesService {
            SELECT 1 FROM safe_zone_monitors szm WHERE szm.safe_zone_id = z.id
          )`,
       [circleId]
+    );
+  }
+
+  /**
+   * Restore safe post-circle capabilities for a departing/removed Patient:
+   *  - SELF-onboarded patients return to independent care_mode = 'SELF' with both capabilities restored.
+   *  - FAMILY-onboarded assisted patients do NOT auto-escalate self-CRUD or discovery without approval.
+   */
+  private async restoreCapabilitiesOnCircleExit(
+    client: any,
+    circleId: string,
+    patientId: string,
+    actorId: string,
+    auditSource: 'CIRCLE_LEFT' | 'CIRCLE_REMOVED' | 'CIRCLE_TERMINATED',
+  ) {
+    const profRes = await client.query(
+      `SELECT onboarding_source, care_mode, can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+       FROM patient_profiles
+       WHERE user_id = $1
+       FOR UPDATE`,
+      [patientId],
+    );
+    const prof = profRes.rows[0];
+    if (!prof) return;
+
+    const isSelfProvenance = prof.onboarding_source !== 'FAMILY';
+    const nextCareMode = isSelfProvenance ? 'SELF' : 'ASSISTED';
+    const nextManageRoutines = isSelfProvenance ? true : Boolean(prof.can_manage_own_routines);
+    const nextFindCaregivers = isSelfProvenance ? true : Boolean(prof.can_find_caregivers);
+    const nextLocationSharing = prof.location_sharing_enabled ?? true;
+
+    await client.query(
+      `UPDATE patient_profiles
+       SET care_mode = $2,
+           can_manage_own_routines = $3,
+           can_find_caregivers = $4,
+           updated_at = NOW()
+       WHERE user_id = $1`,
+      [patientId, nextCareMode, nextManageRoutines, nextFindCaregivers],
+    );
+
+    await client.query(
+      `INSERT INTO patient_capability_audit_logs (
+         patient_id, changed_by, source, circle_id,
+         care_mode, can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        patientId,
+        actorId,
+        auditSource,
+        circleId,
+        nextCareMode,
+        nextManageRoutines,
+        nextFindCaregivers,
+        nextLocationSharing,
+      ],
     );
   }
 
@@ -417,9 +490,15 @@ export class CareCirclesService {
     const res = await pool.query(
       `SELECT u.id, u.id as patient_id, pca.id as association_id, pca.circle_id, pca.associated_at,
               u.name, u.email, u.phone, u.photo_url, u.date_of_birth, u.gender,
+              COALESCE(
+                pp.care_mode,
+                CASE WHEN pp.onboarding_source = 'FAMILY' THEN 'ASSISTED' ELSE 'SELF' END
+              ) AS care_mode,
+              COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
               ps.safety_state, ps.last_known_lat, ps.last_known_lng, ps.last_ping_at
        FROM patient_circle_associations pca
        JOIN users u ON pca.patient_id = u.id
+       LEFT JOIN patient_profiles pp ON pp.user_id = u.id
        LEFT JOIN patient_states ps ON ps.patient_id = u.id
        WHERE pca.circle_id = $1
        ORDER BY pca.associated_at ASC`,
@@ -514,6 +593,13 @@ export class CareCirclesService {
           `DELETE FROM patient_circle_associations WHERE circle_id = $1 AND patient_id = $2`,
           [circleId, targetMember.user_id]
         );
+        await this.restoreCapabilitiesOnCircleExit(
+          client,
+          circleId,
+          targetMember.user_id,
+          actorId,
+          'CIRCLE_REMOVED',
+        );
       }
 
       await client.query('DELETE FROM circle_permissions WHERE member_id = $1', [memberIdToRemove]);
@@ -589,9 +675,9 @@ export class CareCirclesService {
       }
 
       // 2. Fetch and validate recipient user
-      const userRes = await client.query('SELECT id, role FROM users WHERE id = $1', [newOwnerId]);
+      const userRes = await client.query('SELECT id, role, is_active FROM users WHERE id = $1', [newOwnerId]);
       const recipientUser = userRes.rows[0];
-      if (!recipientUser) {
+      if (!recipientUser || recipientUser.is_active === false) {
         throw new AppError('USER_NOT_FOUND', 'Recipient user not found', 404);
       }
       if (recipientUser.role === 'PATIENT') {
@@ -626,21 +712,23 @@ export class CareCirclesService {
         [recipientMember.id]
       );
 
-      // 6. Ensure previous owner becomes regular MEMBER
+      // 6. Ensure previous owner retains accurate non-owner role ('CAREGIVER' or 'MEMBER')
+      const oldOwnerUserRes = await client.query('SELECT role FROM users WHERE id = $1', [currentOwnerId]);
+      const previousOwnerRole = oldOwnerUserRes.rows[0]?.role === 'CAREGIVER' ? 'CAREGIVER' : 'MEMBER';
       const oldOwnerMemberRes = await client.query(
         'SELECT id FROM care_circle_members WHERE circle_id = $1 AND user_id = $2',
         [circleId, currentOwnerId]
       );
       if (oldOwnerMemberRes.rows[0]) {
         await client.query(
-          `UPDATE care_circle_members SET role_in_circle = 'MEMBER' WHERE id = $1`,
-          [oldOwnerMemberRes.rows[0].id]
+          `UPDATE care_circle_members SET role_in_circle = $2 WHERE id = $1`,
+          [oldOwnerMemberRes.rows[0].id, previousOwnerRole]
         );
       } else {
         await client.query(
           `INSERT INTO care_circle_members (circle_id, user_id, role_in_circle, joined_at)
-           VALUES ($1, $2, 'MEMBER', NOW())`,
-          [circleId, currentOwnerId]
+           VALUES ($1, $2, $3, NOW())`,
+          [circleId, currentOwnerId, previousOwnerRole]
         );
       }
 
@@ -766,6 +854,13 @@ export class CareCirclesService {
         await client.query(
           `DELETE FROM patient_circle_associations WHERE circle_id = $1 AND patient_id = $2`,
           [circleId, userId]
+        );
+        await this.restoreCapabilitiesOnCircleExit(
+          client,
+          circleId,
+          userId,
+          userId,
+          'CIRCLE_LEFT',
         );
       }
 

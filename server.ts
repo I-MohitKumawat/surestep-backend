@@ -22,6 +22,7 @@ import voiceRouter         from './modules/voice/voice.router';
 import cognitionRouter     from './modules/cognition/cognition.router';
 import reportsRouter       from './modules/cognition/reports.router';
 import notificationsRouter from './modules/notifications/notifications.router';
+import activityRouter      from './modules/activity/activity.router';
 import paymentsRouter      from './modules/payments/payments.router';
 import familyRouter        from './modules/family/family.router';
 import mediaRouter         from './modules/media/media.router';
@@ -133,6 +134,14 @@ io.on('connection', async (socket) => {
         const { default: pool } = await import('./db/config');
         const isAuth = await isAuthorizedForPatientRoom(pool, userId, userRole, data.patientId);
         if (isAuth) {
+          const consentRes = await pool.query(
+            `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+            [data.patientId]
+          );
+          const sharingVal = consentRes.rows[0]?.location_sharing_enabled;
+          if (sharingVal === false) {
+            return;
+          }
           io.to(`patient:${data.patientId}`).emit('location:request', { patientId: data.patientId });
         } else {
           console.warn(`[WebSocket] User ${userId} unauthorized to request location for patient:${data.patientId}`);
@@ -354,6 +363,7 @@ app.use(`${api}/familiarity`,   voiceRouter);
 app.use(`${api}/cognition`,     cognitionRouter);
 app.use(`${api}/reports`,       reportsRouter);
 app.use(`${api}/alerts`,        notificationsRouter);
+app.use(`${api}/activity`,      activityRouter);
 app.use(`${api}/payments`,      paymentsRouter);
 app.use(`${api}/family`,        familyRouter);
 app.use(`${api}/media`,         mediaRouter);

@@ -91,6 +91,50 @@ export async function upsertPatientProfile(req: Request, res: Response) {
   ok(res, { profile });
 }
 
+const UpdatePatientCapabilitiesSchema = z
+  .object({
+    can_manage_own_routines: z.boolean().optional(),
+    manageOwnRoutines: z.boolean().optional(),
+    can_find_caregivers: z.boolean().optional(),
+    findCaregivers: z.boolean().optional(),
+    location_sharing_enabled: z.boolean().optional(),
+    locationSharingEnabled: z.boolean().optional(),
+  })
+  .strict();
+
+export async function updatePatientCapabilities(req: Request, res: Response) {
+  if (req.user!.role !== 'PATIENT') {
+    throw new AppError('ROLE_NOT_PERMITTED', 'Only patients may update their capability settings', 403);
+  }
+  const parsed = UpdatePatientCapabilitiesSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid capability update';
+    throw new AppError('VALIDATION_ERROR', message, 422);
+  }
+
+  const canManageOwnRoutines =
+    parsed.data.can_manage_own_routines ?? parsed.data.manageOwnRoutines;
+  const canFindCaregivers =
+    parsed.data.can_find_caregivers ?? parsed.data.findCaregivers;
+  const locationSharingEnabled =
+    parsed.data.location_sharing_enabled ?? parsed.data.locationSharingEnabled;
+
+  if (
+    canManageOwnRoutines === undefined &&
+    canFindCaregivers === undefined &&
+    locationSharingEnabled === undefined
+  ) {
+    throw new AppError('VALIDATION_ERROR', 'No capability setting provided', 422);
+  }
+
+  const capabilities = await svc.updatePatientCapabilities(req.user!.id, {
+    can_manage_own_routines: canManageOwnRoutines,
+    can_find_caregivers: canFindCaregivers,
+    location_sharing_enabled: locationSharingEnabled,
+  });
+  ok(res, { capabilities });
+}
+
 export async function getPatientProfile(req: Request, res: Response) {
   const profile = await svc.getPatientProfile(req.params.id);
   ok(res, { profile });

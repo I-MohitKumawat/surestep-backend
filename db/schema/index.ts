@@ -78,6 +78,10 @@ export const patientProfiles = pgTable('patient_profiles', {
   communicationPreferences: text('communication_preferences').array().notNull().default([]),
   otherConditions: text('other_conditions').array().notNull().default([]),
   onboardingSource: varchar('onboarding_source', { length: 30 }).notNull().default('SELF'),
+  careMode: varchar('care_mode', { length: 20 }).notNull().default('SELF'),
+  canManageOwnRoutines: boolean('can_manage_own_routines').notNull().default(true),
+  canFindCaregivers: boolean('can_find_caregivers').notNull().default(true),
+  locationSharingEnabled: boolean('location_sharing_enabled').notNull().default(true),
   emergencyContactUserId: uuid('emergency_contact_user_id').references(() => users.id, { onDelete: 'set null' }),
   emergencyContactStatus: varchar('emergency_contact_status', { length: 30 }).notNull().default('UNLINKED'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -231,8 +235,23 @@ export const circleJoinRequests = pgTable('circle_join_requests', {
   userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
   invitationId: uuid('invitation_id').notNull().references(() => circleInvitations.id, { onDelete: 'restrict' }),
   status: varchar('status', { length: 20 }).notNull().default('PENDING'),
+  requestedManageOwnRoutines: boolean('requested_manage_own_routines'),
+  requestedFindCaregivers: boolean('requested_find_caregivers'),
   reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'restrict' }),
   reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const patientCapabilityAuditLogs = pgTable('patient_capability_audit_logs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  changedBy: uuid('changed_by').references(() => users.id, { onDelete: 'set null' }),
+  source: varchar('source', { length: 50 }).notNull(),
+  circleId: uuid('circle_id').references(() => careCircles.id, { onDelete: 'set null' }),
+  careMode: varchar('care_mode', { length: 20 }).notNull(),
+  canManageOwnRoutines: boolean('can_manage_own_routines').notNull(),
+  canFindCaregivers: boolean('can_find_caregivers').notNull(),
+  locationSharingEnabled: boolean('location_sharing_enabled').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -387,18 +406,31 @@ export const memories = pgTable('memories', {
   title: varchar('title', { length: 150 }).notNull(),
   mediaType: varchar('media_type', { length: 20 }).notNull(),
   mediaKey: text('media_key'),
+  mediaAssetId: uuid('media_asset_id').references(() => patientMediaAssets.id, { onDelete: 'set null' }),
   caption: text('caption'),
   associatedPersonId: uuid('associated_person_id').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const memoryViewMarkers = pgTable('memory_view_markers', {
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  lastViewedAt: timestamp('last_viewed_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const activityAttempts = pgTable('activity_attempts', {
   id: uuid('id').defaultRandom().primaryKey(),
   patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
-  activityType: varchar('activity_type', { length: 30 }).notNull(),
+  activityType: varchar('activity_type', { length: 48 }).notNull(),
+  activityId: varchar('activity_id', { length: 64 }),
+  variant: varchar('variant', { length: 64 }),
+  clientSessionId: varchar('client_session_id', { length: 128 }),
   durationSeconds: integer('duration_seconds').notNull().default(0),
   completed: boolean('completed').notNull().default(false),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  recordedBy: uuid('recorded_by').references(() => users.id, { onDelete: 'set null' }),
   metrics: jsonb('metrics').notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });

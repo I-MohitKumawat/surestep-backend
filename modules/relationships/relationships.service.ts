@@ -86,7 +86,8 @@ export async function getMyCaregivers(patientId: string) {
             c.availability_types, c.hourly_rate as hourly_rate_inr, c.daily_rate as daily_rate_inr,
             c.professional_role, c.rating, c.rating_count,
             cr.id as relationship_id, 'CAREGIVER' as relationship_type,
-            cr.status, pa.assigned_at as confirmed_at
+            cr.status, pa.assigned_at as confirmed_at,
+            ARRAY[pa.patient_id] AS assigned_patient_ids
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles cc ON cr.circle_id = cc.id
@@ -103,13 +104,55 @@ export async function getMyCaregivers(patientId: string) {
 }
 
 /**
- * Members of the Patient's active Care Circle. For a FAMILY caller the
- * Patient is resolved from their Circle participation.
+ * Caller-authorized caregiver connections across all active Care Circles the Family user
+ * belongs to. Explicitly separates relationship membership from patient assignments.
  */
-export async function getMyFamily(userId: string, role: string) {
-  let patientId = userId;
+export async function getMyCircleCaregivers(familyUserId: string) {
+  const result = await pool.query(
+    `SELECT DISTINCT ON (u.id)
+            u.id, u.name, u.photo_url, u.city, u.phone,
+            c.bio, c.years_of_experience, c.specializations, c.languages_spoken,
+            c.availability_types, c.hourly_rate as hourly_rate_inr, c.daily_rate as daily_rate_inr,
+            c.professional_role, c.rating, c.rating_count,
+            cr.id as relationship_id, 'CAREGIVER' as relationship_type,
+            cr.status, cr.created_at as confirmed_at,
+            COALESCE(
+              ARRAY_AGG(DISTINCT pa.patient_id) FILTER (WHERE pa.is_active = TRUE AND pa.patient_id IS NOT NULL),
+              '{}'::uuid[]
+            ) AS assigned_patient_ids
+     FROM caregiver_relationships cr
+     JOIN care_circles cc ON cr.circle_id = cc.id
+     JOIN users u ON u.id = cr.caregiver_id
+     LEFT JOIN caregiver_profiles c ON c.user_id = cr.caregiver_id
+     LEFT JOIN patient_assignments pa ON pa.relationship_id = cr.id AND pa.is_active = TRUE
+     WHERE cc.terminated_at IS NULL
+       AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+       AND (
+         cc.owner_id = $1
+         OR EXISTS (
+           SELECT 1 FROM care_circle_members m
+           WHERE m.circle_id = cc.id AND m.user_id = $1
+         )
+       )
+     GROUP BY u.id, c.user_id, cr.id
+     ORDER BY u.id, cr.created_at DESC`,
+    [familyUserId],
+  );
+  return result.rows;
+}
 
-  if (role === 'FAMILY') {
+/**
+ * Members of the Patient's active Care Circle. When `requestedPatientId` is supplied,
+ * returns members of the Circle coordinating that specific patient (after caller check).
+ */
+export async function getMyFamily(
+  userId: string,
+  role: string,
+  requestedPatientId?: string,
+) {
+  let patientId = requestedPatientId || userId;
+
+  if (!requestedPatientId && role === 'FAMILY') {
     const resolved = await pool.query(
       `SELECT pca.patient_id
        FROM patient_circle_associations pca

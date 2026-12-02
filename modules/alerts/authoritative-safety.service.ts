@@ -19,11 +19,122 @@ import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { User } from '../../shared/types';
 
+function isValidCoordinatePair(lat: unknown, lng: unknown): boolean {
+  const latNum = lat != null ? Number(lat) : NaN;
+  const lngNum = lng != null ? Number(lng) : NaN;
+  return (
+    Number.isFinite(latNum) &&
+    Math.abs(latNum) <= 90 &&
+    Number.isFinite(lngNum) &&
+    Math.abs(lngNum) <= 180
+  );
+}
+
+export function sanitizeAlertRow<T extends Record<string, any>>(
+  row: T,
+  locationAccessAllowed: boolean,
+): T & {
+  location_access_allowed: boolean;
+  trigger_lat: number | null;
+  trigger_lng: number | null;
+} {
+  const rawLat = row.trigger_lat ?? row.lat ?? null;
+  const rawLng = row.trigger_lng ?? row.lng ?? null;
+  const hasValidCoords = locationAccessAllowed && isValidCoordinatePair(rawLat, rawLng);
+  const latNum = hasValidCoords ? Number(rawLat) : null;
+  const lngNum = hasValidCoords ? Number(rawLng) : null;
+
+  return {
+    ...row,
+    location_access_allowed: Boolean(locationAccessAllowed),
+    trigger_lat: latNum,
+    trigger_lng: lngNum,
+    ...(Object.prototype.hasOwnProperty.call(row, 'lat') ? { lat: latNum } : {}),
+    ...(Object.prototype.hasOwnProperty.call(row, 'lng') ? { lng: lngNum } : {}),
+  };
+}
+
 export class AuthoritativeSafetyService {
+  private async getPatientSharingEnabled(patientId: string): Promise<boolean> {
+    const res = await pool.query(
+      `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+      [patientId],
+    );
+    const val = res.rows[0]?.location_sharing_enabled;
+    return val === undefined || val === null ? true : Boolean(val);
+  }
+
+  async canAccessPatientLocation(
+    actor: { id: string; role: string } | undefined,
+    patientId: string,
+    circleId?: string | null,
+  ): Promise<boolean> {
+    if (!actor || !patientId) return false;
+    if (actor.id === patientId) return true;
+
+    const sharingEnabled = await this.getPatientSharingEnabled(patientId);
+    if (!sharingEnabled) return false;
+
+    if (actor.role === 'CAREGIVER') {
+      const assignRes = await pool.query(
+        `SELECT 1
+         FROM patient_assignments pa
+         JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+         JOIN care_circles c ON cr.circle_id = c.id
+         WHERE cr.caregiver_id = $1
+           AND pa.patient_id = $2
+           AND ($3::uuid IS NULL OR cr.circle_id = $3)
+           AND pa.is_active = TRUE
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           AND c.terminated_at IS NULL
+         LIMIT 1`,
+        [actor.id, patientId, circleId ?? null],
+      );
+      return assignRes.rows.length > 0;
+    }
+
+    const memberRes = await pool.query(
+      `SELECT 1
+       FROM patient_circle_associations pca
+       JOIN care_circles c ON pca.circle_id = c.id
+       WHERE pca.patient_id = $1
+         AND ($2::uuid IS NULL OR c.id = $2)
+         AND c.terminated_at IS NULL
+         AND (
+           c.owner_id = $3
+           OR EXISTS (
+             SELECT 1 FROM care_circle_members m
+             WHERE m.circle_id = c.id AND m.user_id = $3
+           )
+         )
+       LIMIT 1`,
+      [patientId, circleId ?? null, actor.id],
+    );
+    return memberRes.rows.length > 0;
+  }
+
+  async sanitizeAlertsForActor<T extends Record<string, any>>(
+    rows: T[],
+    actor?: { id: string; role: string },
+  ) {
+    const cache = new Map<string, boolean>();
+    const sanitized = [];
+    for (const row of rows) {
+      const key = `${row.patient_id}:${row.circle_id ?? ''}`;
+      let allowed = cache.get(key);
+      if (allowed === undefined) {
+        allowed = await this.canAccessPatientLocation(actor, row.patient_id, row.circle_id ?? null);
+        cache.set(key, allowed);
+      }
+      sanitized.push(sanitizeAlertRow(row, allowed));
+    }
+    return sanitized;
+  }
+
   /**
    * 1. Trigger SOS Alert (Patient-initiated)
    */
-  async triggerSOS(patientId: string, lat?: number, lng?: number) {
+  async triggerSOS(patientId: string, lat?: number | null, lng?: number | null) {
     // 1. Resolve patient's active Care Circle
     const circleRes = await pool.query(
       `SELECT pca.circle_id
@@ -48,6 +159,11 @@ export class AuthoritativeSafetyService {
       throw new AppError('NO_ACTIVE_CIRCLE', 'Patient must belong to an active Care Circle to dispatch safety alerts', 400);
     }
 
+    const sharingEnabled = await this.getPatientSharingEnabled(patientId);
+    const hasCoords = isValidCoordinatePair(lat, lng);
+    const storedLat = sharingEnabled && hasCoords ? Number(lat) : null;
+    const storedLng = sharingEnabled && hasCoords ? Number(lng) : null;
+
     const dedupKey = `SOS_${patientId}_${Math.floor(Date.now() / 60000)}`;
 
     const alertRes = await pool.query(
@@ -58,10 +174,12 @@ export class AuthoritativeSafetyService {
        DO UPDATE SET trigger_lat = COALESCE(EXCLUDED.trigger_lat, safety_alerts.trigger_lat),
                      trigger_lng = COALESCE(EXCLUDED.trigger_lng, safety_alerts.trigger_lng)
        RETURNING *`,
-      [circleId, patientId, lat || null, lng || null, dedupKey]
+      [circleId, patientId, storedLat, storedLng, dedupKey]
     );
 
     const alert = alertRes.rows[0];
+    const patientRoomAlert = sanitizeAlertRow(alert, Boolean(sharingEnabled && storedLat !== null));
+    const circleRoomAlert = sanitizeAlertRow(alert, false);
 
     // Reflect the SOS in the patient's derived state so every client sees
     // a consistent safety state without polling the alert table directly.
@@ -93,30 +211,33 @@ export class AuthoritativeSafetyService {
       console.warn('[AuthoritativeSafetyService] SOS push failed:', err);
     }
 
-    // Dispatch socket broadcast
+    // Dispatch socket broadcast (strip unauthorized/unconsented coordinates)
     try {
       const { io } = await import('../../server');
       io.to(`patient:${patientId}`).emit('sos:triggered', {
         alertId: alert.id,
         patientId,
         alertType: 'SOS_MANUAL',
-        lat,
-        lng,
+        lat: patientRoomAlert.trigger_lat,
+        lng: patientRoomAlert.trigger_lng,
+        location_access_allowed: patientRoomAlert.location_access_allowed,
         triggeredAt: alert.triggered_at,
       });
       io.to(`circle:${circleId}`).emit('sos:triggered', {
         alertId: alert.id,
         patientId,
         alertType: 'SOS_MANUAL',
-        lat,
-        lng,
+        lat: null,
+        lng: null,
+        location_access_allowed: false,
         triggeredAt: alert.triggered_at,
       });
-      io.to(`patient:${patientId}`).emit('alert:new', { alert });
-      io.to(`patient:${patientId}`).emit('alert:updated', { alert });
+      io.to(`patient:${patientId}`).emit('alert:new', { alert: patientRoomAlert });
+      io.to(`patient:${patientId}`).emit('alert:updated', { alert: patientRoomAlert });
+      io.to(`circle:${circleId}`).emit('alert:new', { alert: circleRoomAlert });
     } catch (_) {}
 
-    return alert;
+    return patientRoomAlert;
   }
 
   /**
@@ -141,6 +262,11 @@ export class AuthoritativeSafetyService {
     const bucket = Math.floor(recordedAt.getTime() / (windowMinutes * 60 * 1000));
     const dedupKey = `ZONE_BREACH:${zoneId}:${patientId}:${bucket}`;
 
+    const sharingEnabled = await this.getPatientSharingEnabled(patientId);
+    const hasCoords = isValidCoordinatePair(lat, lng);
+    const storedLat = sharingEnabled && hasCoords ? Number(lat) : null;
+    const storedLng = sharingEnabled && hasCoords ? Number(lng) : null;
+
     const alertRes = await pool.query(
       `INSERT INTO safety_alerts (
          circle_id, patient_id, alert_type, status,
@@ -148,11 +274,14 @@ export class AuthoritativeSafetyService {
        ) VALUES ($1, $2, 'ZONE_BREACH', 'TRIGGERED', $3, $4, $5, $6, $7)
        ON CONFLICT (dedup_key) DO NOTHING
        RETURNING *`,
-      [circleId, patientId, lat, lng, zoneId, dedupKey, recordedAt.toISOString()],
+      [circleId, patientId, storedLat, storedLng, zoneId, dedupKey, recordedAt.toISOString()],
     );
 
     const alert = alertRes.rows[0];
     if (!alert) return null;
+
+    const patientRoomAlert = sanitizeAlertRow(alert, Boolean(sharingEnabled && storedLat !== null));
+    const circleRoomAlert = sanitizeAlertRow(alert, false);
 
     try {
       const patientRow = await pool.query('SELECT name FROM users WHERE id = $1', [patientId]);
@@ -173,12 +302,12 @@ export class AuthoritativeSafetyService {
 
     try {
       const { io } = await import('../../server');
-      io.to(`patient:${patientId}`).emit('alert:new', { alert });
-      io.to(`patient:${patientId}`).emit('alert:updated', { alert });
-      io.to(`circle:${circleId}`).emit('alert:new', { alert });
+      io.to(`patient:${patientId}`).emit('alert:new', { alert: patientRoomAlert });
+      io.to(`patient:${patientId}`).emit('alert:updated', { alert: patientRoomAlert });
+      io.to(`circle:${circleId}`).emit('alert:new', { alert: circleRoomAlert });
     } catch (_) {}
 
-    return alert;
+    return patientRoomAlert;
   }
 
   /**
@@ -220,31 +349,60 @@ export class AuthoritativeSafetyService {
         updatedStatus = 'ACTIVE';
       }
 
-      // Insert response into ledger
-      const respRes = await client.query(
-        `INSERT INTO safety_alert_responses (alert_id, responder_id, action, notes)
-         VALUES ($1, $2, 'IM_RESPONDING', $3)
-         RETURNING *`,
-        [alertId, responderUser.id, notes || null]
+      // Idempotent responder check inside the FOR UPDATE alert lock
+      const existingResp = await client.query(
+        `SELECT * FROM safety_alert_responses
+         WHERE alert_id = $1 AND responder_id = $2 AND action = 'IM_RESPONDING'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [alertId, responderUser.id]
       );
+
+      let responseRow = existingResp.rows[0];
+      const isNewResponse = !responseRow;
+      if (!responseRow) {
+        const respRes = await client.query(
+          `INSERT INTO safety_alert_responses (alert_id, responder_id, action, notes)
+           VALUES ($1, $2, 'IM_RESPONDING', $3)
+           RETURNING *`,
+          [alertId, responderUser.id, notes || null]
+        );
+        responseRow = respRes.rows[0];
+      }
 
       await client.query('COMMIT');
 
-      // Socket broadcast
-      try {
-        const { io } = await import('../../server');
-        io.to(`patient:${alert.patient_id}`).emit('alert:response', {
-          alertId,
-          responderId: responderUser.id,
-          responderName: responderUser.name,
-          action: 'IM_RESPONDING',
-          respondedAt: respRes.rows[0].created_at,
-        });
-      } catch (_) {}
+      // Socket broadcast only on new response or status transition
+      if (isNewResponse) {
+        try {
+          const { io } = await import('../../server');
+          io.to(`patient:${alert.patient_id}`).emit('alert:response', {
+            alertId,
+            responderId: responderUser.id,
+            responderName: responderUser.name,
+            action: 'IM_RESPONDING',
+            respondedAt: responseRow.created_at,
+          });
+          io.to(`circle:${alert.circle_id}`).emit('alert:response', {
+            alertId,
+            responderId: responderUser.id,
+            responderName: responderUser.name,
+            action: 'IM_RESPONDING',
+            respondedAt: responseRow.created_at,
+          });
+        } catch (_) {}
+      }
+
+      const locAllowed = await this.canAccessPatientLocation(
+        { id: responderUser.id, role: responderUser.role },
+        alert.patient_id,
+        alert.circle_id,
+      );
 
       return {
-        alert: { ...alert, status: updatedStatus },
-        response: respRes.rows[0],
+        alert: sanitizeAlertRow({ ...alert, status: updatedStatus }, locAllowed),
+        response: responseRow,
+        already_responded: !isNewResponse,
       };
     } catch (err) {
       await client.query('ROLLBACK');
@@ -311,13 +469,15 @@ export class AuthoritativeSafetyService {
       await client.query('COMMIT');
 
       // If no other open alerts remain, clear the derived SOS state.
+      let remainingOpenAlerts = 0;
       try {
         const openRes = await pool.query(
           `SELECT COUNT(*)::int AS count FROM safety_alerts
            WHERE patient_id = $1 AND status <> 'RESOLVED'`,
           [alert.patient_id],
         );
-        if ((openRes.rows[0]?.count ?? 0) === 0) {
+        remainingOpenAlerts = openRes.rows[0]?.count ?? 0;
+        if (remainingOpenAlerts === 0) {
           await pool.query(
             `UPDATE patient_states
              SET safety_state = 'SAFE', sos_active = FALSE, computed_at = NOW()
@@ -355,15 +515,29 @@ export class AuthoritativeSafetyService {
           resolvedBy: resolverUser.id,
           resolvedAt: updateRes.rows[0].resolved_at,
         });
-        io.to(`patient:${alert.patient_id}`).emit('state:change', {
-          patient_id: alert.patient_id,
-          safety_state: 'SAFE',
-          computed_at: new Date().toISOString(),
+        io.to(`circle:${alert.circle_id}`).emit('alert:resolved', {
+          alertId,
+          resolvedBy: resolverUser.id,
+          resolvedAt: updateRes.rows[0].resolved_at,
         });
+        if (remainingOpenAlerts === 0) {
+          io.to(`patient:${alert.patient_id}`).emit('state:change', {
+            patient_id: alert.patient_id,
+            safety_state: 'SAFE',
+            sos_active: false,
+            computed_at: new Date().toISOString(),
+          });
+        }
       } catch (_) {}
 
+      const locAllowed = await this.canAccessPatientLocation(
+        { id: resolverUser.id, role: resolverUser.role },
+        alert.patient_id,
+        alert.circle_id,
+      );
+
       return {
-        alert: updateRes.rows[0],
+        alert: sanitizeAlertRow(updateRes.rows[0], locAllowed),
         response: respRes.rows[0],
       };
     } catch (err) {
@@ -436,13 +610,60 @@ export class AuthoritativeSafetyService {
     sql += ` GROUP BY sa.id, u.id, res_u.id, sz.id ORDER BY sa.triggered_at DESC`;
 
     const res = await pool.query(sql, params);
-    return res.rows;
+    return this.sanitizeAlertsForActor(res.rows, actor);
+  }
+
+  /**
+   * 4b. Get single Safety Alert Detail (strictly authorized recipient only)
+   */
+  async getAlertDetail(alertId: string, actor: { id: string; role: string }) {
+    const res = await pool.query(
+      `SELECT sa.*, u.name as patient_name, u.photo_url as patient_photo,
+              sz.name as zone_name,
+              res_u.name as resolved_by_name,
+              COALESCE(
+                json_agg(
+                  json_build_object(
+                    'response_id', sar.id,
+                    'responder_id', sar.responder_id,
+                    'responder_name', ru.name,
+                    'responder_role', ru.role,
+                    'action', sar.action,
+                    'notes', sar.notes,
+                    'created_at', sar.created_at
+                  )
+                ) FILTER (WHERE sar.id IS NOT NULL),
+                '[]'::json
+              ) as responses
+       FROM safety_alerts sa
+       JOIN users u ON sa.patient_id = u.id
+       LEFT JOIN safe_zones sz ON sa.safe_zone_id = sz.id
+       LEFT JOIN users res_u ON sa.resolved_by = res_u.id
+       LEFT JOIN safety_alert_responses sar ON sa.id = sar.alert_id
+       LEFT JOIN users ru ON sar.responder_id = ru.id
+       WHERE sa.id = $1
+       GROUP BY sa.id, u.id, res_u.id, sz.id`,
+      [alertId],
+    );
+
+    const alert = res.rows[0];
+    if (!alert) {
+      throw new AppError('NOT_FOUND', 'Safety alert not found', 404);
+    }
+
+    await this.assertAuthorizedRecipient(alert.circle_id, alert.patient_id, {
+      id: actor.id,
+      role: actor.role,
+    } as User);
+
+    const [sanitized] = await this.sanitizeAlertsForActor([alert], actor);
+    return sanitized;
   }
 
   /**
    * 5. List Alerts for a Patient
    */
-  async listPatientAlerts(patientId: string, status?: string) {
+  async listPatientAlerts(patientId: string, status?: string, actor?: { id: string; role: string }) {
     let sql = `
       SELECT sa.*, u.name as patient_name,
              COALESCE(
@@ -472,7 +693,7 @@ export class AuthoritativeSafetyService {
     sql += ` GROUP BY sa.id, u.id ORDER BY sa.triggered_at DESC`;
 
     const res = await pool.query(sql, params);
-    return res.rows;
+    return this.sanitizeAlertsForActor(res.rows, actor);
   }
 
   /**
@@ -486,11 +707,14 @@ export class AuthoritativeSafetyService {
         `SELECT pa.id
          FROM patient_assignments pa
          JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+         JOIN care_circles c ON cr.circle_id = c.id
          WHERE cr.caregiver_id = $1
            AND pa.patient_id = $2
+           AND cr.circle_id = $3
            AND pa.is_active = TRUE
-           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')`,
-        [user.id, patientId]
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           AND c.terminated_at IS NULL`,
+        [user.id, patientId, circleId]
       );
       if (assignCheck.rows.length === 0) {
         throw new AppError('CAREGIVER_NOT_ASSIGNED', 'Caregiver is not assigned to this patient', 403);
@@ -498,14 +722,23 @@ export class AuthoritativeSafetyService {
       return;
     }
 
-    // Family or other member in circle
+    // Family or other member in active Circle coordinating this patient
     const memberCheck = await pool.query(
-      `SELECT 1 FROM care_circles c
-       WHERE c.id = $1 AND c.owner_id = $2
-       UNION
-       SELECT 1 FROM care_circle_members m
-       WHERE m.circle_id = $1 AND m.user_id = $2`,
-      [circleId, user.id]
+      `SELECT 1
+       FROM patient_circle_associations pca
+       JOIN care_circles c ON pca.circle_id = c.id
+       WHERE c.id = $1
+         AND pca.patient_id = $2
+         AND c.terminated_at IS NULL
+         AND (
+           c.owner_id = $3
+           OR EXISTS (
+             SELECT 1 FROM care_circle_members m
+             WHERE m.circle_id = c.id AND m.user_id = $3
+           )
+         )
+       LIMIT 1`,
+      [circleId, patientId, user.id]
     );
 
     if (memberCheck.rows.length > 0) return;
