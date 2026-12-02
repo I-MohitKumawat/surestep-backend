@@ -125,53 +125,15 @@ router.get('/caregiver/my-earnings',
 // ─── Caregiver Discovery ──────────────────────────────────────────────────────
 
 /**
- * GET /caregivers/discover
- * Public caregiver profile search. Returns is_discoverable=TRUE caregivers.
- * Query params: city, specialization, availability, max_rate
+ * GET /caregivers/discover — Disabled legacy alias (use /api/v1/care/discovery/caregivers)
  */
 router.get('/caregivers/discover',
-  asyncHandler(async (req: Request, res: Response) => {
-    const { city, specialization, availability, max_rate, limit = '20', cursor } = req.query as any;
-
-    let query = `
-      SELECT cp.*, u.name, u.photo_url, u.city, u.preferred_language
-      FROM caregiver_profiles cp
-      JOIN users u ON u.id = cp.user_id
-      WHERE cp.is_discoverable = TRUE AND cp.is_verified = TRUE
-        AND u.is_active = TRUE AND u.deleted_at IS NULL
-    `;
-    const params: any[] = [];
-    let i = 1;
-
-    if (city) {
-      query += ` AND u.city ILIKE $${i++}`;
-      params.push(`%${city}%`);
-    }
-    if (specialization) {
-      query += ` AND $${i++} = ANY(cp.specializations)`;
-      params.push(specialization);
-    }
-    if (availability) {
-      query += ` AND $${i++} = ANY(cp.availability_types)`;
-      params.push(availability);
-    }
-    if (max_rate) {
-      query += ` AND (cp.hourly_rate IS NULL OR cp.hourly_rate <= $${i++})`;
-      params.push(parseFloat(max_rate));
-    }
-    if (cursor) {
-      query += ` AND cp.rating < $${i++}`;
-      params.push(parseFloat(cursor));
-    }
-
-    query += ` ORDER BY cp.rating DESC NULLS LAST, cp.rating_count DESC LIMIT $${i}`;
-    params.push(parseInt(limit) + 1);
-
-    const result = await pool.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const caregivers = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
-
-    ok(res, { caregivers, has_more });
+  asyncHandler(async (_req: Request, _res: Response) => {
+    throw new AppError(
+      'ENDPOINT_DEPRECATED',
+      'Legacy caregiver discovery endpoint under /payments is disabled. Use /api/v1/care/discovery/caregivers.',
+      410,
+    );
   }),
 );
 

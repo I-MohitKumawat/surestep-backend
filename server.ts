@@ -212,6 +212,9 @@ app.get('/health', (_req, res) => {
 // Safe for production — does NOT expose credentials or passwords.
 // Tests DNS resolution of the external Render Postgres hostname and a live pool query.
 app.get('/health/db', async (_req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DIAGNOSTIC_ENDPOINTS !== 'true') {
+    return res.status(404).json({ success: false, error: 'Route not found' });
+  }
   const rawUrl = process.env.DATABASE_URL || '';
 
   // Extract raw hostname only (safe to log)
@@ -339,6 +342,9 @@ app.get('/health/db', async (_req, res) => {
 
 // ─── Migrations Endpoint ──────────────────────────────────────────────────────
 app.get('/health/migrations', async (_req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DIAGNOSTIC_ENDPOINTS !== 'true') {
+    return res.status(404).json({ success: false, error: 'Route not found' });
+  }
   try {
     const { runMigrations } = await import('./db/migrator');
     const result = await runMigrations();
@@ -373,7 +379,14 @@ app.use(`${api}/care/discovery`, discoveryRouter);
 app.use(`${api}/care-requests`,  careRequestsRouter);
 app.use(`${api}/care-circles`,        careCirclesRouter);
 app.use(api,                          memoriesRouter);
-app.use('/uploads',             express.static(path.join(process.cwd(), 'uploads')));
+app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {
+  dotfiles: 'deny',
+  index: false,
+  setHeaders: (res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  },
+}));
 
 // ─── 404 Not Found Handler ───────────────────────────────────────────────────
 app.use((_req, res) => {

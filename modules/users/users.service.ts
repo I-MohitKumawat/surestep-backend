@@ -476,6 +476,20 @@ export async function getPatientProfile(patientId: string) {
   );
   if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Patient user not found', 404);
   const row = result.rows[0];
+  const formatPgDate = (val: unknown): string | null => {
+    if (!val) return null;
+    if (val instanceof Date) {
+      if (Number.isNaN(val.getTime())) return null;
+      const yyyy = val.getFullYear();
+      const mm = String(val.getMonth() + 1).padStart(2, '0');
+      const dd = String(val.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    const s = String(val).trim();
+    if (!s) return null;
+    const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    return isoMatch ? isoMatch[1] : s;
+  };
   return {
     user_id: patientId,
     name: row.name || '',
@@ -483,13 +497,13 @@ export async function getPatientProfile(patientId: string) {
     photo_url: row.photo_url || null,
     city: row.city || '',
     preferred_language: resolvePreferredLanguage(row.preferred_language),
-    date_of_birth: row.date_of_birth ? String(row.date_of_birth).split('T')[0] : null,
+    date_of_birth: formatPgDate(row.date_of_birth),
     gender: row.gender || '',
     emergency_contact_name: row.emergency_contact_name || '',
     emergency_contact_phone: row.emergency_contact_phone || '',
     emergency_contact_relation: row.emergency_contact_relation || '',
     diagnosis: row.diagnosis || '',
-    diagnosis_date: row.diagnosis_date ? String(row.diagnosis_date).split('T')[0] : null,
+    diagnosis_date: formatPgDate(row.diagnosis_date),
     severity_level: row.severity_level || '',
     living_arrangement: row.living_arrangement || '',
     care_needs: row.care_needs || [],
@@ -998,7 +1012,7 @@ export async function deleteAccount(userId: string) {
     if (user.firebase_uid && !user.firebase_uid.startsWith('mock-') && !user.firebase_uid.startsWith('DEL_')) {
       try {
         await adminAuth.deleteUser(user.firebase_uid);
-        console.log(`[deleteAccount] Deleted Firebase Auth user ${user.firebase_uid}`);
+        console.log(`[deleteAccount] Deleted Firebase Auth credential for account ${user.id}`);
       } catch (fbErr: any) {
         console.warn(`[deleteAccount] Firebase Auth user delete notice:`, fbErr?.message);
       }
@@ -1037,12 +1051,25 @@ export async function changePhoneNumber(userId: string, newPhone: string, newPho
       verifiedPhone = cleanPhone;
     } else {
       const decoded = await adminAuth.verifyIdToken(newPhoneToken);
-      if (decoded.phone_number) {
-        verifiedPhone = decoded.phone_number;
+      if (!decoded.phone_number) {
+        throw new AppError(
+          'VERIFICATION_TOKEN_REQUIRED',
+          'Phone verification claim missing in Firebase token',
+          401,
+        );
       }
+      if (decoded.phone_number !== cleanPhone) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Verified phone token does not match requested phone number',
+          403,
+        );
+      }
+      verifiedPhone = decoded.phone_number;
       newFirebaseUid = decoded.uid;
     }
-  } catch {
+  } catch (authErr: any) {
+    if (authErr instanceof AppError) throw authErr;
     throw new AppError('UNAUTHORIZED', 'Invalid or expired phone verification token', 401);
   }
 

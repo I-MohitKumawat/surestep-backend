@@ -59,7 +59,7 @@ export const authenticate = async (
       );
       if (phoneResult.rows[0]) {
         const existingUser = phoneResult.rows[0];
-        console.log(`[AuthMiddleware] Syncing firebase_uid for user ${existingUser.id} from ${existingUser.firebase_uid} to ${firebaseUid}`);
+        console.log(`[AuthMiddleware] Synced firebase_uid for user ${existingUser.id}`);
         const updateRes = await pool.query(
           'UPDATE users SET firebase_uid = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
           [firebaseUid, existingUser.id]
