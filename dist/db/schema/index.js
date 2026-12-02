@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.patientMediaAssets = exports.activityAttempts = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
+exports.patientMediaAssets = exports.activityAttempts = exports.memoryViewMarkers = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.patientCapabilityAuditLogs = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
 const drizzle_orm_1 = require("drizzle-orm");
 const pg_core_1 = require("drizzle-orm/pg-core");
 const bytea = (0, pg_core_1.customType)({
@@ -63,6 +63,10 @@ exports.patientProfiles = (0, pg_core_1.pgTable)('patient_profiles', {
     communicationPreferences: (0, pg_core_1.text)('communication_preferences').array().notNull().default([]),
     otherConditions: (0, pg_core_1.text)('other_conditions').array().notNull().default([]),
     onboardingSource: (0, pg_core_1.varchar)('onboarding_source', { length: 30 }).notNull().default('SELF'),
+    careMode: (0, pg_core_1.varchar)('care_mode', { length: 20 }).notNull().default('SELF'),
+    canManageOwnRoutines: (0, pg_core_1.boolean)('can_manage_own_routines').notNull().default(true),
+    canFindCaregivers: (0, pg_core_1.boolean)('can_find_caregivers').notNull().default(true),
+    locationSharingEnabled: (0, pg_core_1.boolean)('location_sharing_enabled').notNull().default(true),
     emergencyContactUserId: (0, pg_core_1.uuid)('emergency_contact_user_id').references(() => exports.users.id, { onDelete: 'set null' }),
     emergencyContactStatus: (0, pg_core_1.varchar)('emergency_contact_status', { length: 30 }).notNull().default('UNLINKED'),
     updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -206,8 +210,22 @@ exports.circleJoinRequests = (0, pg_core_1.pgTable)('circle_join_requests', {
     userId: (0, pg_core_1.uuid)('user_id').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),
     invitationId: (0, pg_core_1.uuid)('invitation_id').notNull().references(() => exports.circleInvitations.id, { onDelete: 'restrict' }),
     status: (0, pg_core_1.varchar)('status', { length: 20 }).notNull().default('PENDING'),
+    requestedManageOwnRoutines: (0, pg_core_1.boolean)('requested_manage_own_routines'),
+    requestedFindCaregivers: (0, pg_core_1.boolean)('requested_find_caregivers'),
     reviewedBy: (0, pg_core_1.uuid)('reviewed_by').references(() => exports.users.id, { onDelete: 'restrict' }),
     reviewedAt: (0, pg_core_1.timestamp)('reviewed_at', { withTimezone: true }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+exports.patientCapabilityAuditLogs = (0, pg_core_1.pgTable)('patient_capability_audit_logs', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    changedBy: (0, pg_core_1.uuid)('changed_by').references(() => exports.users.id, { onDelete: 'set null' }),
+    source: (0, pg_core_1.varchar)('source', { length: 50 }).notNull(),
+    circleId: (0, pg_core_1.uuid)('circle_id').references(() => exports.careCircles.id, { onDelete: 'set null' }),
+    careMode: (0, pg_core_1.varchar)('care_mode', { length: 20 }).notNull(),
+    canManageOwnRoutines: (0, pg_core_1.boolean)('can_manage_own_routines').notNull(),
+    canFindCaregivers: (0, pg_core_1.boolean)('can_find_caregivers').notNull(),
+    locationSharingEnabled: (0, pg_core_1.boolean)('location_sharing_enabled').notNull(),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 exports.caregiverRelationships = (0, pg_core_1.pgTable)('caregiver_relationships', {
@@ -326,17 +344,29 @@ exports.memories = (0, pg_core_1.pgTable)('memories', {
     title: (0, pg_core_1.varchar)('title', { length: 150 }).notNull(),
     mediaType: (0, pg_core_1.varchar)('media_type', { length: 20 }).notNull(),
     mediaKey: (0, pg_core_1.text)('media_key'),
+    mediaAssetId: (0, pg_core_1.uuid)('media_asset_id').references(() => exports.patientMediaAssets.id, { onDelete: 'set null' }),
     caption: (0, pg_core_1.text)('caption'),
     associatedPersonId: (0, pg_core_1.uuid)('associated_person_id').references(() => exports.users.id, { onDelete: 'set null' }),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+exports.memoryViewMarkers = (0, pg_core_1.pgTable)('memory_view_markers', {
+    userId: (0, pg_core_1.uuid)('user_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    lastViewedAt: (0, pg_core_1.timestamp)('last_viewed_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
 exports.activityAttempts = (0, pg_core_1.pgTable)('activity_attempts', {
     id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
     patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),
-    activityType: (0, pg_core_1.varchar)('activity_type', { length: 30 }).notNull(),
+    activityType: (0, pg_core_1.varchar)('activity_type', { length: 48 }).notNull(),
+    activityId: (0, pg_core_1.varchar)('activity_id', { length: 64 }),
+    variant: (0, pg_core_1.varchar)('variant', { length: 64 }),
+    clientSessionId: (0, pg_core_1.varchar)('client_session_id', { length: 128 }),
     durationSeconds: (0, pg_core_1.integer)('duration_seconds').notNull().default(0),
     completed: (0, pg_core_1.boolean)('completed').notNull().default(false),
+    completedAt: (0, pg_core_1.timestamp)('completed_at', { withTimezone: true }),
+    recordedBy: (0, pg_core_1.uuid)('recorded_by').references(() => exports.users.id, { onDelete: 'set null' }),
     metrics: (0, pg_core_1.jsonb)('metrics').notNull().default({}),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
 });

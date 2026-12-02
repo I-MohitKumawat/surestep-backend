@@ -11,6 +11,39 @@
  * Patient summaries and Care Circle membership are canonical Care Circle
  * read surfaces (GET /care-circles/my, GET /care-circles/:circleId).
  */
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -79,10 +112,10 @@ router.get('/profile', (0, authenticate_1.requireRoles)('FAMILY'), (0, response_
     });
 }));
 const ProfileUpdateSchema = zod_1.z.object({
-    relation_label: zod_1.z.string().max(50).optional(),
-    proximity: zod_1.z.string().max(50).optional(),
-    involvement_interests: zod_1.z.array(zod_1.z.string()).optional(),
-    avatar_url: zod_1.z.string().optional(),
+    relation_label: zod_1.z.string().max(50).nullable().optional(),
+    proximity: zod_1.z.string().max(50).nullable().optional(),
+    involvement_interests: zod_1.z.array(zod_1.z.string()).nullable().optional(),
+    avatar_url: zod_1.z.string().nullable().optional(),
     whatsapp_number: zod_1.z.string().max(20).optional().nullable(),
     notify_on_breach: zod_1.z.boolean().optional(),
     notify_on_missed_critical: zod_1.z.boolean().optional(),
@@ -90,17 +123,77 @@ const ProfileUpdateSchema = zod_1.z.object({
     notify_on_daily_digest: zod_1.z.boolean().optional(),
     digest_frequency: zod_1.z.enum(['DAILY', 'WEEKLY']).optional(),
 });
+async function fetchJoinedFamilyProfile(userId) {
+    const res = await config_1.default.query(`SELECT fp.*, u.name, u.photo_url, u.phone, u.city, u.date_of_birth, u.gender, u.preferred_language
+     FROM family_profiles fp JOIN users u ON u.id = fp.user_id
+     WHERE fp.user_id = $1`, [userId]);
+    const row = res.rows[0];
+    return row ? { ...row, preferred_language: (0, languages_1.resolvePreferredLanguage)(row.preferred_language) } : null;
+}
+async function syncFamilyPrefsToNotificationSettings(userId, updates) {
+    const hasDigest = updates.digest_frequency !== undefined || updates.notify_on_daily_digest !== undefined;
+    const hasCrit = updates.notify_on_sos !== undefined || updates.notify_on_breach !== undefined;
+    if (!hasDigest && !hasCrit)
+        return;
+    const { getOrCreateNotificationSettings, updateNotificationSettings } = await Promise.resolve().then(() => __importStar(require('../notifications/notification.service')));
+    const current = await getOrCreateNotificationSettings(userId);
+    const patch = {};
+    if (hasDigest) {
+        if (updates.notify_on_daily_digest === false) {
+            patch.digest_frequency = 'NONE';
+        }
+        else if (updates.digest_frequency !== undefined) {
+            patch.digest_frequency = updates.digest_frequency;
+        }
+        else if (updates.notify_on_daily_digest === true && current?.digest_frequency === 'NONE') {
+            patch.digest_frequency = 'DAILY';
+        }
+    }
+    if (hasCrit) {
+        if (updates.notify_on_sos === false) {
+            patch.critical_alert_pref = 'NONE';
+        }
+        else if (updates.notify_on_breach === false) {
+            patch.critical_alert_pref = 'SOS_ONLY';
+        }
+        else if (updates.notify_on_breach === true) {
+            patch.critical_alert_pref = 'ALL';
+        }
+    }
+    if (Object.keys(patch).length > 0) {
+        await updateNotificationSettings(userId, patch, { skipFamilyMirror: true });
+    }
+}
 router.patch('/profile', (0, authenticate_1.requireRoles)('FAMILY'), (0, response_1.asyncHandler)(async (req, res) => {
-    const updates = ProfileUpdateSchema.parse(req.body);
+    const parsed = ProfileUpdateSchema.parse(req.body);
+    const updates = { ...parsed };
+    if (updates.whatsapp_number !== undefined) {
+        const trimmed = typeof updates.whatsapp_number === 'string' ? updates.whatsapp_number.trim() : '';
+        if (!trimmed) {
+            updates.whatsapp_number = null;
+        }
+        else {
+            const digits = trimmed.replace(/\D/g, '');
+            if (digits.length < 7 || digits.length > 15) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', 'WhatsApp number must contain 7 to 15 digits', 422);
+            }
+            updates.whatsapp_number = trimmed;
+        }
+    }
+    if (updates.involvement_interests === null) {
+        updates.involvement_interests = [];
+    }
     // Build dynamic SET clause
     const fields = Object.keys(updates).filter((k) => updates[k] !== undefined);
     if (!fields.length)
-        return (0, response_1.ok)(res, { updated: false });
+        return (0, response_1.ok)(res, { updated: false, profile: await fetchJoinedFamilyProfile(req.user.id) });
     try {
         const setClauses = fields.map((f, i) => `${f} = $${i + 2}`).join(', ');
         const values = fields.map((f) => updates[f]);
-        const result = await config_1.default.query(`INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`, [req.user.id, ...values]);
-        (0, response_1.ok)(res, { profile: result.rows[0] });
+        await config_1.default.query(`INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`, [req.user.id, ...values]);
+        await config_1.default.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1 AND NULLIF(TRIM(name), '') IS NOT NULL`, [req.user.id]);
+        await syncFamilyPrefsToNotificationSettings(req.user.id, updates).catch(() => undefined);
+        (0, response_1.ok)(res, { profile: await fetchJoinedFamilyProfile(req.user.id) });
     }
     catch (err) {
         console.warn('[family.router] Full family_profiles update failed, falling back to core columns:', err?.message);
@@ -115,10 +208,12 @@ router.patch('/profile', (0, authenticate_1.requireRoles)('FAMILY'), (0, respons
         if (coreFields.length > 0) {
             const setClauses = coreFields.map((f, i) => `${f} = $${i + 2}`).join(', ');
             const values = coreFields.map((f) => coreUpdates[f]);
-            const result = await config_1.default.query(`INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`, [req.user.id, ...values]);
-            return (0, response_1.ok)(res, { profile: result.rows[0] });
+            await config_1.default.query(`INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`, [req.user.id, ...values]);
+            await config_1.default.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1 AND NULLIF(TRIM(name), '') IS NOT NULL`, [req.user.id]);
+            await syncFamilyPrefsToNotificationSettings(req.user.id, updates).catch(() => undefined);
+            return (0, response_1.ok)(res, { profile: await fetchJoinedFamilyProfile(req.user.id) });
         }
-        (0, response_1.ok)(res, { updated: false });
+        (0, response_1.ok)(res, { updated: false, profile: await fetchJoinedFamilyProfile(req.user.id) });
     }
 }));
 exports.default = router;

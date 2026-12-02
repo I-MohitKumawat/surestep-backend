@@ -24,8 +24,8 @@ export async function getMyPatients(caregiverId: string) {
             ps.last_ping_at, ps.sos_active, ps.computed_at,
             COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
             sz.name AS current_zone_name,
-            COALESCE(ps.battery_pct, lp.battery_pct) AS battery_pct,
-            ps.network_status,
+            lp.battery_pct AS battery_pct,
+            NULL::text AS network_status,
             lp.accuracy_m, lp.speed_kmh, lp.recorded_at AS latest_ping_at,
             (
               SELECT COUNT(*)::int

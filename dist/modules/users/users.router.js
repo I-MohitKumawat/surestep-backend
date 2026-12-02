@@ -46,8 +46,9 @@ router.get('/me', (0, response_1.asyncHandler)(ctrl.getMe));
 router.patch('/me', (0, response_1.asyncHandler)(ctrl.updateMe));
 router.delete('/me', (0, response_1.asyncHandler)(ctrl.deleteMe));
 router.post('/change-phone', (0, response_1.asyncHandler)(ctrl.changePhone));
-// Patient profile
+// Patient profile & independent capabilities
 router.put('/patient', (0, response_1.asyncHandler)(ctrl.upsertPatientProfile));
+router.patch('/patient/capabilities', (0, response_1.asyncHandler)(ctrl.updatePatientCapabilities));
 router.get('/patient/:id', (0, requireRelationship_1.requireRelationship)('id'), (0, response_1.asyncHandler)(ctrl.getPatientProfile));
 // Caregiver profile (public fields available, full profile requires relationship)
 router.put('/caregiver', (0, response_1.asyncHandler)(ctrl.upsertCaregiverProfile));

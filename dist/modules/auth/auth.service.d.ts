@@ -9,7 +9,7 @@ interface ProvisionInput {
 }
 /**
  * Creates the in-app user row after Firebase sign-in.
- * Idempotent — returns existing row if already provisioned.
+ * Idempotent and transactional — preserves established roles and avoids race corruption.
  */
 export declare function provisionUser(input: ProvisionInput): Promise<User>;
 /**

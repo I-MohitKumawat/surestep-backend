@@ -160,8 +160,10 @@ export async function evaluateAwareness(
   }
 
   const occurrences = await pool.query(
-    `SELECT status, category, scheduled_time FROM routine_occurrences
-     WHERE patient_id = $1 AND scheduled_date = CURRENT_DATE`,
+    `SELECT ro.status, rd.category, ro.scheduled_time
+     FROM routine_occurrences ro
+     JOIN routine_definitions rd ON ro.routine_id = rd.id
+     WHERE ro.patient_id = $1 AND ro.scheduled_date = CURRENT_DATE`,
     [patientId],
   );
 
@@ -191,8 +193,8 @@ export async function evaluateAwareness(
     `INSERT INTO patient_states
        (patient_id, location_state, safety_state, routine_state, engagement_state,
         last_known_lat, last_known_lng, last_known_zone_id, last_ping_at, stationary_since,
-        battery_pct, network_status, computed_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$12,$9,$10,$11,NOW())
+        computed_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$10,$9,NOW())
      ON CONFLICT (patient_id) DO UPDATE SET
        location_state   = EXCLUDED.location_state,
        safety_state     = EXCLUDED.safety_state,
@@ -202,13 +204,10 @@ export async function evaluateAwareness(
        last_known_zone_id = EXCLUDED.last_known_zone_id,
        last_ping_at     = EXCLUDED.last_ping_at,
        stationary_since = EXCLUDED.stationary_since,
-       battery_pct      = COALESCE(EXCLUDED.battery_pct, patient_states.battery_pct),
-       network_status   = COALESCE(EXCLUDED.network_status, patient_states.network_status),
        computed_at      = NOW()`,
     [
       patientId, location_state, safety_state, routine_state, engagement_state,
-      lat, lng, last_known_zone_id, stationary_since,
-      battery_pct ?? null, network_status ?? null, obsIso,
+      lat, lng, last_known_zone_id, stationary_since, obsIso,
     ],
   );
 

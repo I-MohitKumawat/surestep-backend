@@ -22,8 +22,11 @@ const config_1 = __importDefault(require("../../db/config"));
 const router = (0, express_1.Router)();
 router.use(authenticate_1.authenticate);
 // ─── Subscriptions ────────────────────────────────────────────────────────────
-/** POST /subscriptions — Family creates/upgrades subscription for a patient */
+/** POST /subscriptions — Disabled pending signed payment gateway webhook verification */
 router.post('/subscriptions', (0, authenticate_1.requireRoles)('FAMILY'), (0, response_1.asyncHandler)(async (req, res) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+        throw new AppError_1.AppError('FEATURE_DISABLED', 'Direct subscription activation is disabled pending signed gateway webhook verification.', 503);
+    }
     const { patient_user_id, tier, razorpay_sub_id } = req.body;
     if (!patient_user_id || !tier) {
         throw new AppError_1.AppError('VALIDATION_ERROR', 'patient_user_id and tier are required', 422);
@@ -45,8 +48,11 @@ router.get('/subscriptions/my', (0, authenticate_1.requireRoles)('FAMILY'), (0, 
     (0, response_1.ok)(res, { subscriptions: result.rows });
 }));
 // ─── Caregiver Payments ───────────────────────────────────────────────────────
-/** POST /caregiver/:caregiverId — Family initiates caregiver payment */
+/** POST /caregiver/:caregiverId — Disabled pending signed payment gateway webhook verification */
 router.post('/caregiver/:caregiverId', (0, authenticate_1.requireRoles)('FAMILY'), (0, response_1.asyncHandler)(async (req, res) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+        throw new AppError_1.AppError('FEATURE_DISABLED', 'Direct caregiver payment initiation is disabled pending signed gateway webhook verification.', 503);
+    }
     const { patient_id, amount, razorpay_order_id } = req.body;
     if (!patient_id || !amount) {
         throw new AppError_1.AppError('VALIDATION_ERROR', 'patient_id and amount are required', 422);
@@ -59,10 +65,13 @@ router.post('/caregiver/:caregiverId', (0, authenticate_1.requireRoles)('FAMILY'
        VALUES ($1,$2,$3,$4,$5,$6,'PENDING') RETURNING *`, [req.user.id, req.params.caregiverId, patient_id, amount, commission, razorpay_order_id ?? null]);
     (0, response_1.created)(res, { payment: result.rows[0] });
 }));
-/** PATCH /caregiver/payments/:paymentId/complete — Mark payment completed (webhook use) */
-router.patch('/caregiver/payments/:paymentId/complete', (0, response_1.asyncHandler)(async (req, res) => {
+/** PATCH /caregiver/payments/:paymentId/complete — Disabled unless direct payment completion is explicitly enabled with owner check */
+router.patch('/caregiver/payments/:paymentId/complete', (0, authenticate_1.requireRoles)('FAMILY'), (0, response_1.asyncHandler)(async (req, res) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+        throw new AppError_1.AppError('FEATURE_DISABLED', 'Direct caregiver payment completion is disabled pending signed gateway webhook verification.', 503);
+    }
     const result = await config_1.default.query(`UPDATE caregiver_payments SET status = 'COMPLETED', paid_at = NOW()
-       WHERE id = $1 RETURNING *`, [req.params.paymentId]);
+       WHERE id = $1 AND from_family_id = $2 RETURNING *`, [req.params.paymentId, req.user.id]);
     if (!result.rows[0])
         throw new AppError_1.AppError('NOT_FOUND', 'Payment not found', 404);
     (0, response_1.ok)(res, { payment: result.rows[0] });
@@ -78,47 +87,10 @@ router.get('/caregiver/my-earnings', (0, authenticate_1.requireRoles)('CAREGIVER
 }));
 // ─── Caregiver Discovery ──────────────────────────────────────────────────────
 /**
- * GET /caregivers/discover
- * Public caregiver profile search. Returns is_discoverable=TRUE caregivers.
- * Query params: city, specialization, availability, max_rate
+ * GET /caregivers/discover — Disabled legacy alias (use /api/v1/care/discovery/caregivers)
  */
-router.get('/caregivers/discover', (0, response_1.asyncHandler)(async (req, res) => {
-    const { city, specialization, availability, max_rate, limit = '20', cursor } = req.query;
-    let query = `
-      SELECT cp.*, u.name, u.photo_url, u.city, u.preferred_language
-      FROM caregiver_profiles cp
-      JOIN users u ON u.id = cp.user_id
-      WHERE cp.is_discoverable = TRUE AND cp.is_verified = TRUE
-        AND u.is_active = TRUE AND u.deleted_at IS NULL
-    `;
-    const params = [];
-    let i = 1;
-    if (city) {
-        query += ` AND u.city ILIKE $${i++}`;
-        params.push(`%${city}%`);
-    }
-    if (specialization) {
-        query += ` AND $${i++} = ANY(cp.specializations)`;
-        params.push(specialization);
-    }
-    if (availability) {
-        query += ` AND $${i++} = ANY(cp.availability_types)`;
-        params.push(availability);
-    }
-    if (max_rate) {
-        query += ` AND (cp.hourly_rate IS NULL OR cp.hourly_rate <= $${i++})`;
-        params.push(parseFloat(max_rate));
-    }
-    if (cursor) {
-        query += ` AND cp.rating < $${i++}`;
-        params.push(parseFloat(cursor));
-    }
-    query += ` ORDER BY cp.rating DESC NULLS LAST, cp.rating_count DESC LIMIT $${i}`;
-    params.push(parseInt(limit) + 1);
-    const result = await config_1.default.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const caregivers = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
-    (0, response_1.ok)(res, { caregivers, has_more });
+router.get('/caregivers/discover', (0, response_1.asyncHandler)(async (_req, _res) => {
+    throw new AppError_1.AppError('ENDPOINT_DEPRECATED', 'Legacy caregiver discovery endpoint under /payments is disabled. Use /api/v1/care/discovery/caregivers.', 410);
 }));
 exports.default = router;
 //# sourceMappingURL=payments.router.js.map

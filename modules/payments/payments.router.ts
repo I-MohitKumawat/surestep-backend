@@ -21,10 +21,17 @@ router.use(authenticate);
 
 // ─── Subscriptions ────────────────────────────────────────────────────────────
 
-/** POST /subscriptions — Family creates/upgrades subscription for a patient */
+/** POST /subscriptions — Disabled pending signed payment gateway webhook verification */
 router.post('/subscriptions',
   requireRoles('FAMILY'),
   asyncHandler(async (req: Request, res: Response) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+      throw new AppError(
+        'FEATURE_DISABLED',
+        'Direct subscription activation is disabled pending signed gateway webhook verification.',
+        503,
+      );
+    }
     const { patient_user_id, tier, razorpay_sub_id } = req.body;
     if (!patient_user_id || !tier) {
       throw new AppError('VALIDATION_ERROR', 'patient_user_id and tier are required', 422);
@@ -61,10 +68,17 @@ router.get('/subscriptions/my',
 
 // ─── Caregiver Payments ───────────────────────────────────────────────────────
 
-/** POST /caregiver/:caregiverId — Family initiates caregiver payment */
+/** POST /caregiver/:caregiverId — Disabled pending signed payment gateway webhook verification */
 router.post('/caregiver/:caregiverId',
   requireRoles('FAMILY'),
   asyncHandler(async (req: Request, res: Response) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+      throw new AppError(
+        'FEATURE_DISABLED',
+        'Direct caregiver payment initiation is disabled pending signed gateway webhook verification.',
+        503,
+      );
+    }
     const { patient_id, amount, razorpay_order_id } = req.body;
     if (!patient_id || !amount) {
       throw new AppError('VALIDATION_ERROR', 'patient_id and amount are required', 422);

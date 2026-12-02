@@ -15,11 +15,38 @@
  *   - No FALSE_ALARM status in V1.
  */
 import { User } from '../../shared/types';
+export declare function sanitizeAlertRow<T extends Record<string, any>>(row: T, locationAccessAllowed: boolean): T & {
+    location_access_allowed: boolean;
+    trigger_lat: number | null;
+    trigger_lng: number | null;
+};
 export declare class AuthoritativeSafetyService {
+    private getPatientSharingEnabled;
+    canAccessPatientLocation(actor: {
+        id: string;
+        role: string;
+    } | undefined, patientId: string, circleId?: string | null): Promise<boolean>;
+    sanitizeAlertsForActor<T extends Record<string, any>>(rows: T[], actor?: {
+        id: string;
+        role: string;
+    }): Promise<(T & {
+        location_access_allowed: boolean;
+        trigger_lat: number | null;
+        trigger_lng: number | null;
+    })[]>;
     /**
      * 1. Trigger SOS Alert (Patient-initiated)
      */
-    triggerSOS(patientId: string, lat?: number, lng?: number): Promise<any>;
+    triggerSOSWithDelivery(patientId: string, lat?: number | null, lng?: number | null): Promise<{
+        alert: any;
+        delivery: {
+            circle_id: any;
+            external_recipient_count: number;
+            notifications_sent: number;
+            emergency_notified: boolean;
+        };
+    }>;
+    triggerSOS(patientId: string, lat?: number | null, lng?: number | null): Promise<any>;
     /**
      * 1b. Create a Safe Zone breach alert (canonical ZONE_BREACH model).
      *
@@ -43,6 +70,7 @@ export declare class AuthoritativeSafetyService {
     respondToAlert(alertId: string, responderUser: User, notes?: string): Promise<{
         alert: any;
         response: any;
+        already_responded: boolean;
     }>;
     /**
      * 3. Resolve Safety Alert
@@ -53,6 +81,7 @@ export declare class AuthoritativeSafetyService {
     resolveAlert(alertId: string, resolverUser: User, notes?: string): Promise<{
         alert: any;
         response: any;
+        patient_safety_observation: import("../../shared/utils/safetyObservation").DerivedSafetyObservation | null;
     }>;
     /**
      * 4. List Alerts for a Care Circle
@@ -66,9 +95,19 @@ export declare class AuthoritativeSafetyService {
         role: string;
     }): Promise<any[]>;
     /**
+     * 4b. Get single Safety Alert Detail (strictly authorized recipient only)
+     */
+    getAlertDetail(alertId: string, actor: {
+        id: string;
+        role: string;
+    }): Promise<any>;
+    /**
      * 5. List Alerts for a Patient
      */
-    listPatientAlerts(patientId: string, status?: string): Promise<any[]>;
+    listPatientAlerts(patientId: string, status?: string, actor?: {
+        id: string;
+        role: string;
+    }): Promise<any[]>;
     /**
      * Helper: Assert actor is authorized to receive and respond to alerts for the patient.
      */

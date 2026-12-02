@@ -38,6 +38,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getMyPatients = getMyPatients;
 exports.getMyCaregivers = getMyCaregivers;
+exports.getMyCircleCaregivers = getMyCircleCaregivers;
 exports.getMyFamily = getMyFamily;
 exports.searchCaregivers = searchCaregivers;
 /**
@@ -52,6 +53,7 @@ exports.searchCaregivers = searchCaregivers;
 const config_1 = __importDefault(require("../../db/config"));
 const discoveryService = __importStar(require("../discovery/discovery.service"));
 const locationFreshness_1 = require("../../shared/utils/locationFreshness");
+const safetyObservation_1 = require("../../shared/utils/safetyObservation");
 /**
  * Patients actively assigned to the authenticated Professional Caregiver.
  */
@@ -61,9 +63,10 @@ async function getMyPatients(caregiverId) {
             cr.start_date as confirmed_at, cr.status as relationship_status,
             ps.location_state, ps.safety_state, ps.routine_state, ps.engagement_state,
             ps.last_ping_at, ps.sos_active, ps.computed_at,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
             sz.name AS current_zone_name,
-            COALESCE(ps.battery_pct, lp.battery_pct) AS battery_pct,
-            ps.network_status,
+            lp.battery_pct AS battery_pct,
+            NULL::text AS network_status,
             lp.accuracy_m, lp.speed_kmh, lp.recorded_at AS latest_ping_at,
             (
               SELECT COUNT(*)::int
@@ -73,11 +76,17 @@ async function getMyPatients(caregiverId) {
               WHERE szm.patient_id = pa.patient_id
                 AND sz2.is_active = TRUE
                 AND c2.terminated_at IS NULL
-            ) AS monitored_zone_count
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = pa.patient_id AND open_al.status <> 'RESOLVED'
+            ) AS open_alerts_count
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles c ON cr.circle_id = c.id
      JOIN users u ON u.id = pa.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = pa.patient_id
      LEFT JOIN patient_states ps ON ps.patient_id = pa.patient_id
      LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
      LEFT JOIN LATERAL (
@@ -94,21 +103,38 @@ async function getMyPatients(caregiverId) {
        CASE ps.safety_state WHEN 'CRITICAL' THEN 0 WHEN 'BREACH' THEN 1 WHEN 'APPROACHING' THEN 2 ELSE 3 END,
        u.name`, [caregiverId]);
     return result.rows.map((row) => {
-        const effectivePingAt = row.last_ping_at ?? row.latest_ping_at ?? null;
+        const sharingEnabled = row.location_sharing_enabled !== false;
+        const effectivePingAt = sharingEnabled ? (row.last_ping_at ?? row.latest_ping_at ?? null) : null;
         const freshness = (0, locationFreshness_1.computeLocationFreshness)(effectivePingAt, row.accuracy_m);
         const monitoredZoneCount = Number(row.monitored_zone_count ?? 0);
-        const hasActiveSafeZone = monitoredZoneCount > 0;
-        const zoneName = hasActiveSafeZone ? (row.current_zone_name ?? null) : null;
+        const derived = (0, safetyObservation_1.deriveSafetyObservation)({
+            locationSharingEnabled: sharingEnabled,
+            lastPingAt: effectivePingAt,
+            accuracyM: row.accuracy_m,
+            monitoredZoneCount,
+            rawSafetyState: row.safety_state,
+            locationState: row.location_state,
+            sosActive: row.sos_active,
+            openAlertsCount: row.open_alerts_count,
+        });
+        const zoneName = sharingEnabled && derived.has_active_safe_zone ? (row.current_zone_name ?? null) : null;
         return {
             ...row,
+            safety_state: derived.safety_state,
+            safety_verified: derived.safety_verified,
+            safety_observation_status: derived.safety_observation_status,
+            incident_status: derived.incident_status,
+            open_incidents_count: derived.open_incidents_count,
+            location_sharing_enabled: sharingEnabled,
+            location_access_allowed: derived.location_access_allowed,
             last_ping_at: effectivePingAt,
-            location_freshness: freshness.freshness_tier,
+            location_freshness: derived.location_freshness,
             is_low_confidence: freshness.is_low_confidence,
             location_age_minutes: freshness.age_minutes,
             monitored_zone_count: monitoredZoneCount,
-            has_active_safe_zone: hasActiveSafeZone,
+            has_active_safe_zone: derived.has_active_safe_zone,
             last_known_zone_name: zoneName,
-            current_zone_name: freshness.freshness_tier === 'CURRENT' ? zoneName : null,
+            current_zone_name: derived.freshness_tier === 'CURRENT' && !freshness.is_low_confidence ? zoneName : null,
         };
     });
 }
@@ -121,7 +147,8 @@ async function getMyCaregivers(patientId) {
             c.availability_types, c.hourly_rate as hourly_rate_inr, c.daily_rate as daily_rate_inr,
             c.professional_role, c.rating, c.rating_count,
             cr.id as relationship_id, 'CAREGIVER' as relationship_type,
-            cr.status, pa.assigned_at as confirmed_at
+            cr.status, pa.assigned_at as confirmed_at,
+            ARRAY[pa.patient_id] AS assigned_patient_ids
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles cc ON cr.circle_id = cc.id
@@ -135,12 +162,46 @@ async function getMyCaregivers(patientId) {
     return result.rows;
 }
 /**
- * Members of the Patient's active Care Circle. For a FAMILY caller the
- * Patient is resolved from their Circle participation.
+ * Caller-authorized caregiver connections across all active Care Circles the Family user
+ * belongs to. Explicitly separates relationship membership from patient assignments.
  */
-async function getMyFamily(userId, role) {
-    let patientId = userId;
-    if (role === 'FAMILY') {
+async function getMyCircleCaregivers(familyUserId) {
+    const result = await config_1.default.query(`SELECT DISTINCT ON (u.id)
+            u.id, u.name, u.photo_url, u.city, u.phone,
+            c.bio, c.years_of_experience, c.specializations, c.languages_spoken,
+            c.availability_types, c.hourly_rate as hourly_rate_inr, c.daily_rate as daily_rate_inr,
+            c.professional_role, c.rating, c.rating_count,
+            cr.id as relationship_id, 'CAREGIVER' as relationship_type,
+            cr.status, cr.created_at as confirmed_at,
+            COALESCE(
+              ARRAY_AGG(DISTINCT pa.patient_id) FILTER (WHERE pa.is_active = TRUE AND pa.patient_id IS NOT NULL),
+              '{}'::uuid[]
+            ) AS assigned_patient_ids
+     FROM caregiver_relationships cr
+     JOIN care_circles cc ON cr.circle_id = cc.id
+     JOIN users u ON u.id = cr.caregiver_id
+     LEFT JOIN caregiver_profiles c ON c.user_id = cr.caregiver_id
+     LEFT JOIN patient_assignments pa ON pa.relationship_id = cr.id AND pa.is_active = TRUE
+     WHERE cc.terminated_at IS NULL
+       AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+       AND (
+         cc.owner_id = $1
+         OR EXISTS (
+           SELECT 1 FROM care_circle_members m
+           WHERE m.circle_id = cc.id AND m.user_id = $1
+         )
+       )
+     GROUP BY u.id, c.user_id, cr.id
+     ORDER BY u.id, cr.created_at DESC`, [familyUserId]);
+    return result.rows;
+}
+/**
+ * Members of the Patient's active Care Circle. When `requestedPatientId` is supplied,
+ * returns members of the Circle coordinating that specific patient (after caller check).
+ */
+async function getMyFamily(userId, role, requestedPatientId) {
+    let patientId = requestedPatientId || userId;
+    if (!requestedPatientId && role === 'FAMILY') {
         const resolved = await config_1.default.query(`SELECT pca.patient_id
        FROM patient_circle_associations pca
        JOIN care_circles c ON pca.circle_id = c.id AND c.terminated_at IS NULL

@@ -28,7 +28,11 @@ export declare function sendToUser(userId: string, payload: FcmPayload): Promise
  *   FAMILY_EXTENDED      → digest-only, never real-time push
  */
 export type CareCircleEventType = 'SOS_TRIGGERED' | 'ZONE_EXIT' | 'APPROACHING_BOUNDARY' | 'TASK_MISSED_CRITICAL' | 'NO_SIGNAL' | 'BATTERY_CRITICAL' | 'GENERAL';
-export declare function sendToCareCircle(patientId: string, payload: FcmPayload, eventType?: CareCircleEventType): Promise<void>;
+export interface CareCircleDispatchResult {
+    recipientCount: number;
+    notificationsCreated: number;
+}
+export declare function sendToCareCircle(patientId: string, payload: FcmPayload, eventType?: CareCircleEventType): Promise<CareCircleDispatchResult>;
 /**
  * @deprecated Use sendToCareCircle instead.
  * Kept for backward compatibility during migration.

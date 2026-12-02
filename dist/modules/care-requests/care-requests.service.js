@@ -152,10 +152,15 @@ async function createCareRequest(user, rawInput) {
         if (input.patientId !== user.id) {
             throw new AppError_1.AppError('TARGET_PATIENT_UNAUTHORIZED', 'Patients can only request care for themselves', 403);
         }
-        // Check onboarding_source
-        const profRes = await config_1.default.query('SELECT onboarding_source FROM patient_profiles WHERE user_id = $1', [user.id]);
-        if (profRes.rows[0]?.onboarding_source === 'FAMILY') {
-            throw new AppError_1.AppError('DISCOVERY_MANAGED_BY_FAMILY', 'Care discovery and requests are managed by your family', 403);
+        const profRes = await config_1.default.query('SELECT onboarding_source, can_find_caregivers FROM patient_profiles WHERE user_id = $1', [user.id]);
+        const prof = profRes.rows[0];
+        const canFindCaregivers = prof
+            ? (prof.can_find_caregivers !== undefined && prof.can_find_caregivers !== null
+                ? Boolean(prof.can_find_caregivers)
+                : prof.onboarding_source !== 'FAMILY')
+            : false;
+        if (!canFindCaregivers) {
+            throw new AppError_1.AppError('DISCOVERY_MANAGED_BY_FAMILY', 'Care discovery and requests are managed by your care circle', 403);
         }
     }
     // Authorization 3: Family member rule

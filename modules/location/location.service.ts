@@ -14,13 +14,13 @@ export async function recordPing(patientId: string, data: {
 }) {
   const result = await pool.query(
     `INSERT INTO location_pings
-       (patient_id, lat, lng, accuracy_m, source, speed_kmh, heading, battery_pct, network_status, recorded_at, is_offline_sync)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       (patient_id, lat, lng, accuracy_m, source, speed_kmh, heading, battery_pct, recorded_at, is_offline_sync)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
      RETURNING *`,
     [
       patientId, data.lat, data.lng, data.accuracy_m ?? null,
       data.source ?? 'PHONE', data.speed_kmh ?? null, data.heading ?? null,
-      data.battery_pct ?? null, data.network_status ?? null, data.recorded_at, data.is_offline_sync ?? false,
+      data.battery_pct ?? null, data.recorded_at, data.is_offline_sync ?? false,
     ],
   );
   return result.rows[0];
@@ -33,7 +33,6 @@ export async function getCurrentLocation(patientId: string, isPatientSelf = fals
   const result = await pool.query(
     `SELECT lp.*,
             ps.safety_state, ps.location_state, ps.sos_active,
-            ps.battery_pct AS state_battery_pct, ps.network_status AS state_network_status,
             sz.name AS zone_name,
             COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
             (

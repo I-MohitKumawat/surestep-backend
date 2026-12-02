@@ -40,7 +40,16 @@ async function deleteDefinition(req, res) {
     (0, response_1.ok)(res, { message: 'Routine definition deactivated', routine });
 }
 async function listOccurrences(req, res) {
-    const occurrences = await authoritative_routines_service_1.authoritativeRoutinesService.listOccurrences(req.params.patientId, req.query.date);
+    const rawDate = req.query.date;
+    let validatedDate;
+    if (rawDate !== undefined) {
+        const strDate = String(rawDate).trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(strDate) || Number.isNaN(Date.parse(`${strDate}T00:00:00Z`))) {
+            throw new AppError_1.AppError('VALIDATION_ERROR', 'Query parameter date must use YYYY-MM-DD format', 400);
+        }
+        validatedDate = strDate;
+    }
+    const occurrences = await authoritative_routines_service_1.authoritativeRoutinesService.listOccurrences(req.params.patientId, validatedDate);
     (0, response_1.ok)(res, { occurrences });
 }
 async function uploadInstructionMedia(req, res) {
@@ -77,7 +86,7 @@ async function signOffOccurrence(req, res) {
         patientId = occCheck.rows[0].patient_id;
         routineId = occCheck.rows[0].routine_id;
     }
-    const result = await authoritative_routines_service_1.authoritativeRoutinesService.signOffOccurrence(patientId, routineId, occurrenceId, req.user, req.body.notes);
+    const result = await authoritative_routines_service_1.authoritativeRoutinesService.signOffOccurrence(patientId, routineId, occurrenceId, req.user, req.body?.notes);
     (0, response_1.ok)(res, result);
 }
 //# sourceMappingURL=routines.controller.js.map

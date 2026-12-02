@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.io = exports.httpServer = void 0;
+exports.io = exports.httpServer = exports.app = void 0;
 require("dotenv/config");
 const express_1 = __importDefault(require("express"));
 const cors_1 = __importDefault(require("cors"));
@@ -59,6 +59,7 @@ const voice_router_1 = __importDefault(require("./modules/voice/voice.router"));
 const cognition_router_1 = __importDefault(require("./modules/cognition/cognition.router"));
 const reports_router_1 = __importDefault(require("./modules/cognition/reports.router"));
 const notifications_router_1 = __importDefault(require("./modules/notifications/notifications.router"));
+const activity_router_1 = __importDefault(require("./modules/activity/activity.router"));
 const payments_router_1 = __importDefault(require("./modules/payments/payments.router"));
 const family_router_1 = __importDefault(require("./modules/family/family.router"));
 const media_router_1 = __importDefault(require("./modules/media/media.router"));
@@ -70,8 +71,8 @@ const care_circles_router_1 = __importDefault(require("./modules/care-circles/ca
 const memories_router_1 = __importDefault(require("./modules/memories/memories.router"));
 const path_1 = __importDefault(require("path"));
 // ─── App Setup ────────────────────────────────────────────────────────────────
-const app = (0, express_1.default)();
-exports.httpServer = (0, http_1.createServer)(app);
+exports.app = (0, express_1.default)();
+exports.httpServer = (0, http_1.createServer)(exports.app);
 // ─── WebSocket Server ─────────────────────────────────────────────────────────
 exports.io = new socket_io_1.Server(exports.httpServer, {
     cors: { origin: '*', methods: ['GET', 'POST'] },
@@ -153,6 +154,11 @@ exports.io.on('connection', async (socket) => {
                 const { default: pool } = await Promise.resolve().then(() => __importStar(require('./db/config')));
                 const isAuth = await isAuthorizedForPatientRoom(pool, userId, userRole, data.patientId);
                 if (isAuth) {
+                    const consentRes = await pool.query(`SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`, [data.patientId]);
+                    const sharingVal = consentRes.rows[0]?.location_sharing_enabled;
+                    if (sharingVal === false) {
+                        return;
+                    }
                     exports.io.to(`patient:${data.patientId}`).emit('location:request', { patientId: data.patientId });
                 }
                 else {
@@ -197,12 +203,12 @@ exports.io.on('connection', async (socket) => {
     }
 });
 // ─── Middleware ───────────────────────────────────────────────────────────────
-app.use((0, helmet_1.default)());
-app.use((0, cors_1.default)());
-app.use((0, morgan_1.default)('dev'));
-app.use(express_1.default.json({ limit: '10mb' }));
+exports.app.use((0, helmet_1.default)());
+exports.app.use((0, cors_1.default)());
+exports.app.use((0, morgan_1.default)('dev'));
+exports.app.use(express_1.default.json({ limit: '10mb' }));
 // ─── Health Check ─────────────────────────────────────────────────────────────
-app.get('/health', (_req, res) => {
+exports.app.get('/health', (_req, res) => {
     // Show only the hostname — no credentials
     const rawUrl = process.env.DATABASE_URL || '';
     let dbHost = null;
@@ -222,7 +228,10 @@ app.get('/health', (_req, res) => {
 // ─── Database Health Check ────────────────────────────────────────────────────
 // Safe for production — does NOT expose credentials or passwords.
 // Tests DNS resolution of the external Render Postgres hostname and a live pool query.
-app.get('/health/db', async (_req, res) => {
+exports.app.get('/health/db', async (_req, res) => {
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DIAGNOSTIC_ENDPOINTS !== 'true') {
+        return res.status(404).json({ success: false, error: 'Route not found' });
+    }
     const rawUrl = process.env.DATABASE_URL || '';
     // Extract raw hostname only (safe to log)
     let rawHost = null;
@@ -345,7 +354,10 @@ app.get('/health/db', async (_req, res) => {
     res.json(result);
 });
 // ─── Migrations Endpoint ──────────────────────────────────────────────────────
-app.get('/health/migrations', async (_req, res) => {
+exports.app.get('/health/migrations', async (_req, res) => {
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DIAGNOSTIC_ENDPOINTS !== 'true') {
+        return res.status(404).json({ success: false, error: 'Route not found' });
+    }
     try {
         const { runMigrations } = await Promise.resolve().then(() => __importStar(require('./db/migrator')));
         const result = await runMigrations();
@@ -357,34 +369,42 @@ app.get('/health/migrations', async (_req, res) => {
 });
 // ─── API Routes ───────────────────────────────────────────────────────────────
 const api = '/api/v1';
-app.use(`${api}/auth`, auth_router_1.default);
-app.use(`${api}/users`, users_router_1.default);
-app.use(`${api}/profiles`, users_router_1.default);
-app.use(`${api}/relationships`, relationships_router_1.default);
-app.use(api, routines_router_1.default);
-app.use(`${api}/location`, location_router_1.default);
-app.use(`${api}/awareness`, awareness_router_1.default);
-app.use(`${api}/voice`, voice_router_1.default);
-app.use(`${api}/familiarity`, voice_router_1.default);
-app.use(`${api}/cognition`, cognition_router_1.default);
-app.use(`${api}/reports`, reports_router_1.default);
-app.use(`${api}/alerts`, notifications_router_1.default);
-app.use(`${api}/payments`, payments_router_1.default);
-app.use(`${api}/family`, family_router_1.default);
-app.use(`${api}/media`, media_router_1.default);
-app.use(`${api}/assessments`, assessment_router_1.default);
-app.use(`${api}/care-plans`, careplan_router_1.default);
-app.use(`${api}/care/discovery`, discovery_router_1.default);
-app.use(`${api}/care-requests`, care_requests_router_1.default);
-app.use(`${api}/care-circles`, care_circles_router_1.default);
-app.use(api, memories_router_1.default);
-app.use('/uploads', express_1.default.static(path_1.default.join(process.cwd(), 'uploads')));
+exports.app.use(`${api}/auth`, auth_router_1.default);
+exports.app.use(`${api}/users`, users_router_1.default);
+exports.app.use(`${api}/profiles`, users_router_1.default);
+exports.app.use(`${api}/relationships`, relationships_router_1.default);
+exports.app.use(api, routines_router_1.default);
+exports.app.use(`${api}/location`, location_router_1.default);
+exports.app.use(`${api}/awareness`, awareness_router_1.default);
+exports.app.use(`${api}/voice`, voice_router_1.default);
+exports.app.use(`${api}/familiarity`, voice_router_1.default);
+exports.app.use(`${api}/cognition`, cognition_router_1.default);
+exports.app.use(`${api}/reports`, reports_router_1.default);
+exports.app.use(`${api}/alerts`, notifications_router_1.default);
+exports.app.use(`${api}/activity`, activity_router_1.default);
+exports.app.use(`${api}/payments`, payments_router_1.default);
+exports.app.use(`${api}/family`, family_router_1.default);
+exports.app.use(`${api}/media`, media_router_1.default);
+exports.app.use(`${api}/assessments`, assessment_router_1.default);
+exports.app.use(`${api}/care-plans`, careplan_router_1.default);
+exports.app.use(`${api}/care/discovery`, discovery_router_1.default);
+exports.app.use(`${api}/care-requests`, care_requests_router_1.default);
+exports.app.use(`${api}/care-circles`, care_circles_router_1.default);
+exports.app.use(api, memories_router_1.default);
+exports.app.use('/uploads', express_1.default.static(path_1.default.join(process.cwd(), 'uploads'), {
+    dotfiles: 'deny',
+    index: false,
+    setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    },
+}));
 // ─── 404 Not Found Handler ───────────────────────────────────────────────────
-app.use((_req, res) => {
+exports.app.use((_req, res) => {
     res.status(404).json({ success: false, error: 'Route not found' });
 });
 // ─── Global Error Handler ─────────────────────────────────────────────────────
-app.use(response_1.errorHandler);
+exports.app.use(response_1.errorHandler);
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────
 function setupGracefulShutdown() {
     let isShuttingDown = false;
@@ -452,5 +472,5 @@ if (require.main === module) {
         }
     });
 }
-exports.default = app;
+exports.default = exports.app;
 //# sourceMappingURL=server.js.map

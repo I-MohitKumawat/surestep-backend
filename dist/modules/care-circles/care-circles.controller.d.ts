@@ -19,6 +19,7 @@ export declare class CareCirclesController {
     revokeActiveInvitation(req: Request, res: Response, next: NextFunction): Promise<void>;
     getInvitation(req: Request, res: Response, next: NextFunction): Promise<void>;
     submitJoinRequest(req: Request, res: Response, next: NextFunction): Promise<void>;
+    getMyPendingJoinRequests(req: Request, res: Response, next: NextFunction): Promise<void>;
     listJoinRequests(req: Request, res: Response, next: NextFunction): Promise<void>;
     reviewJoinRequest(req: Request, res: Response, next: NextFunction): Promise<void>;
     grantPermission(req: Request, res: Response, next: NextFunction): Promise<void>;

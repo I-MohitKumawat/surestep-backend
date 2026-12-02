@@ -75,6 +75,12 @@ exports.ROUTINE_CATEGORIES = [
 exports.OCCURRENCE_HORIZON_DAYS = 14;
 const MAX_TIMES_PER_DAY = 24;
 const DEFAULT_TIME = '09:00';
+const RAW_APP_TIMEZONE = (process.env.APP_TIMEZONE || 'Asia/Kolkata').trim();
+const APP_TIMEZONE = /^[A-Za-z0-9_/+.-]+$/.test(RAW_APP_TIMEZONE)
+    ? RAW_APP_TIMEZONE
+    : 'Asia/Kolkata';
+const TZ_CURRENT_DATE = `(NOW() AT TIME ZONE '${APP_TIMEZONE}')::date`;
+const TZ_CURRENT_TIME = `(NOW() AT TIME ZONE '${APP_TIMEZONE}')::time`;
 function normalizeTime(value) {
     if (typeof value !== 'string')
         return null;
@@ -427,7 +433,7 @@ class AuthoritativeRoutinesService {
          SET status = 'CANCELLED'
          WHERE routine_id = $1
            AND status = 'SCHEDULED'
-           AND scheduled_date >= CURRENT_DATE`, [routineId]);
+           AND scheduled_date >= ${TZ_CURRENT_DATE}`, [routineId]);
             const definition = hydrateRowInstructions(res.rows[0], patientId);
             if (definition.is_active) {
                 await this.materializeDefinition(definition, client);
@@ -485,7 +491,7 @@ class AuthoritativeRoutinesService {
          SET status = 'CANCELLED'
          WHERE routine_id = $1
            AND status = 'SCHEDULED'
-           AND scheduled_date >= CURRENT_DATE`, [routineId]);
+           AND scheduled_date >= ${TZ_CURRENT_DATE}`, [routineId]);
             await client.query('COMMIT');
             await this.notifyRoutineDefinitionChanged(patientId, routineId, 'deleted');
             return res.rows[0];
@@ -510,7 +516,7 @@ class AuthoritativeRoutinesService {
        FROM routine_occurrences o
        JOIN routine_definitions d ON o.routine_id = d.id
        LEFT JOIN routine_completions c ON o.id = c.occurrence_id
-       WHERE o.patient_id = $1 AND o.scheduled_date = COALESCE($2::date, CURRENT_DATE)
+       WHERE o.patient_id = $1 AND o.scheduled_date = COALESCE($2::date, ${TZ_CURRENT_DATE})
        ORDER BY o.scheduled_time ASC`, [patientId, date || null]);
         return res.rows.map((row) => hydrateRowInstructions(row, patientId));
     }
@@ -649,8 +655,8 @@ class AuthoritativeRoutinesService {
         const res = await client.query(`SELECT to_char(d, 'YYYY-MM-DD') AS scheduled_date,
               EXTRACT(DOW FROM d)::int AS dow
        FROM generate_series(
-         CURRENT_DATE::timestamp,
-         (CURRENT_DATE + ($1::int - 1))::timestamp,
+         ${TZ_CURRENT_DATE}::timestamp,
+         (${TZ_CURRENT_DATE} + ($1::int - 1))::timestamp,
          interval '1 day'
        ) AS d`, [horizonDays]);
         return res.rows;
@@ -719,8 +725,8 @@ class AuthoritativeRoutinesService {
        SET status = 'ONGOING', started_at = COALESCE(started_at, NOW())
        WHERE status = 'SCHEDULED'
          AND (
-           scheduled_date < CURRENT_DATE
-           OR (scheduled_date = CURRENT_DATE AND scheduled_time <= CURRENT_TIME)
+           scheduled_date < ${TZ_CURRENT_DATE}
+           OR (scheduled_date = ${TZ_CURRENT_DATE} AND scheduled_time <= ${TZ_CURRENT_TIME})
          )${patientFilter}`, params);
         const overdueRes = await client.query(`UPDATE routine_occurrences o
        SET status = 'OVERDUE'
@@ -736,8 +742,8 @@ class AuthoritativeRoutinesService {
                OR (n.scheduled_date = o.scheduled_date AND n.scheduled_time > o.scheduled_time)
              )
              AND (
-               n.scheduled_date < CURRENT_DATE
-               OR (n.scheduled_date = CURRENT_DATE AND n.scheduled_time <= CURRENT_TIME)
+               n.scheduled_date < ${TZ_CURRENT_DATE}
+               OR (n.scheduled_date = ${TZ_CURRENT_DATE} AND n.scheduled_time <= ${TZ_CURRENT_TIME})
              )
          )`, params);
         return {
@@ -753,7 +759,7 @@ class AuthoritativeRoutinesService {
        WHERE o.routine_id = d.id
          AND d.is_active = FALSE
          AND o.status = 'SCHEDULED'
-         AND o.scheduled_date >= CURRENT_DATE`);
+         AND o.scheduled_date >= ${TZ_CURRENT_DATE}`);
         return res.rowCount ?? 0;
     }
     /**

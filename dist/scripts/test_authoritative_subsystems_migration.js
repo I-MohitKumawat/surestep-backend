@@ -335,8 +335,8 @@ async function runAuthoritativeSubsystemsSuite() {
         });
         node_assert_1.default.strictEqual(result.freshnessTier, 'CURRENT');
         node_assert_1.default.strictEqual(result.breachAlertGenerated, true);
-        node_assert_1.default.strictEqual(result.triggeredAlerts[0]?.alert_type, 'ZONE_BREACH');
-        node_assert_1.default.strictEqual(result.triggeredAlerts[0]?.status, 'TRIGGERED');
+        node_assert_1.default.strictEqual(result.triggeredAlerts?.[0]?.alert_type, 'ZONE_BREACH');
+        node_assert_1.default.strictEqual(result.triggeredAlerts?.[0]?.status, 'TRIGGERED');
     });
     // ===========================================================================
     // 5. Safety & Alert Subsystem

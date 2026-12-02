@@ -29,8 +29,9 @@ async function provision(req, res) {
     let firebaseUid;
     let firebaseEmail;
     let firebasePhone;
+    const isDevMockToken = idToken.startsWith('mock-dev-') && (0, devAuth_1.isDevAuthBypassAllowed)();
     try {
-        if (idToken.startsWith('mock-dev-') && (0, devAuth_1.isDevAuthBypassAllowed)()) {
+        if (isDevMockToken) {
             firebaseUid = idToken.replace('-token', '-uid');
             firebaseEmail = `${firebaseUid}@surestep.app`;
         }
@@ -44,12 +45,16 @@ async function provision(req, res) {
     catch {
         throw new AppError_1.AppError('UNAUTHORIZED', 'Invalid or expired Firebase token', 401);
     }
+    if (!isDevMockToken && firebasePhone && body.phone && body.phone !== firebasePhone) {
+        throw new AppError_1.AppError('FORBIDDEN', 'Phone number does not match verified Firebase credentials', 403);
+    }
+    const verifiedPhone = firebasePhone ?? (isDevMockToken ? body.phone : undefined);
     const user = await (0, auth_service_1.provisionUser)({
         firebaseUid,
         email: firebaseEmail,
         name: body.name,
         role: body.role,
-        phone: body.phone || firebasePhone,
+        phone: verifiedPhone,
         preferred_language: body.preferred_language,
     });
     (0, response_1.created)(res, { user });

@@ -12,24 +12,25 @@ exports.getCareCircleMapLocations = getCareCircleMapLocations;
 const config_1 = __importDefault(require("../../db/config"));
 const helpers_1 = require("../../shared/utils/helpers");
 const locationFreshness_1 = require("../../shared/utils/locationFreshness");
+const safetyObservation_1 = require("../../shared/utils/safetyObservation");
 // ─── Ping Ingestion ───────────────────────────────────────────────────────────
 async function recordPing(patientId, data) {
     const result = await config_1.default.query(`INSERT INTO location_pings
-       (patient_id, lat, lng, accuracy_m, source, speed_kmh, heading, battery_pct, network_status, recorded_at, is_offline_sync)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       (patient_id, lat, lng, accuracy_m, source, speed_kmh, heading, battery_pct, recorded_at, is_offline_sync)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
      RETURNING *`, [
         patientId, data.lat, data.lng, data.accuracy_m ?? null,
         data.source ?? 'PHONE', data.speed_kmh ?? null, data.heading ?? null,
-        data.battery_pct ?? null, data.network_status ?? null, data.recorded_at, data.is_offline_sync ?? false,
+        data.battery_pct ?? null, data.recorded_at, data.is_offline_sync ?? false,
     ]);
     return result.rows[0];
 }
 // ─── Trail & Current ──────────────────────────────────────────────────────────
-async function getCurrentLocation(patientId) {
+async function getCurrentLocation(patientId, isPatientSelf = false) {
     const result = await config_1.default.query(`SELECT lp.*,
             ps.safety_state, ps.location_state, ps.sos_active,
-            ps.battery_pct AS state_battery_pct, ps.network_status AS state_network_status,
             sz.name AS zone_name,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
             (
               SELECT COUNT(*)::int
               FROM safe_zone_monitors szm
@@ -38,9 +39,15 @@ async function getCurrentLocation(patientId) {
               WHERE szm.patient_id = lp.patient_id
                 AND sz2.is_active = TRUE
                 AND c2.terminated_at IS NULL
-            ) AS monitored_zone_count
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = lp.patient_id AND open_al.status <> 'RESOLVED'
+            ) AS open_alerts_count
      FROM location_pings lp
      LEFT JOIN patient_states ps ON ps.patient_id = lp.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = lp.patient_id
      LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
      WHERE lp.patient_id = $1
      ORDER BY lp.recorded_at DESC
@@ -48,24 +55,45 @@ async function getCurrentLocation(patientId) {
     const row = result.rows[0];
     if (!row)
         return null;
+    const sharingEnabled = row.location_sharing_enabled !== false;
+    const hideCoords = !sharingEnabled && !isPatientSelf;
     const freshness = (0, locationFreshness_1.computeLocationFreshness)(row.recorded_at, row.accuracy_m);
     const monitoredZoneCount = Number(row.monitored_zone_count ?? 0);
-    const hasActiveSafeZone = monitoredZoneCount > 0;
-    const zoneName = hasActiveSafeZone ? (row.zone_name ?? null) : null;
+    const derived = (0, safetyObservation_1.deriveSafetyObservation)({
+        locationSharingEnabled: sharingEnabled,
+        lastPingAt: row.recorded_at,
+        accuracyM: row.accuracy_m,
+        monitoredZoneCount,
+        rawSafetyState: row.safety_state,
+        locationState: row.location_state,
+        sosActive: row.sos_active,
+        openAlertsCount: row.open_alerts_count,
+        isPatientSelf,
+    });
+    const zoneName = !hideCoords && derived.has_active_safe_zone ? (row.zone_name ?? null) : null;
     return {
         ...row,
-        latitude: row.lat != null ? Number(row.lat) : null,
-        longitude: row.lng != null ? Number(row.lng) : null,
+        lat: hideCoords ? null : row.lat,
+        lng: hideCoords ? null : row.lng,
+        latitude: !hideCoords && row.lat != null ? Number(row.lat) : null,
+        longitude: !hideCoords && row.lng != null ? Number(row.lng) : null,
         accuracy_meters: row.accuracy_m != null ? Number(row.accuracy_m) : null,
         battery_pct: row.battery_pct ?? row.state_battery_pct ?? null,
         network_status: row.network_status ?? row.state_network_status ?? null,
-        last_ping_at: row.recorded_at ?? null,
-        freshness_tier: freshness.freshness_tier,
-        location_freshness: freshness.freshness_tier,
+        last_ping_at: hideCoords ? null : (row.recorded_at ?? null),
+        safety_state: derived.safety_state,
+        safety_verified: derived.safety_verified,
+        safety_observation_status: derived.safety_observation_status,
+        incident_status: derived.incident_status,
+        open_incidents_count: derived.open_incidents_count,
+        location_sharing_enabled: sharingEnabled,
+        location_access_allowed: derived.location_access_allowed,
+        freshness_tier: derived.freshness_tier,
+        location_freshness: derived.location_freshness,
         is_low_confidence: freshness.is_low_confidence,
         monitored_zone_count: monitoredZoneCount,
-        has_active_safe_zone: hasActiveSafeZone,
-        current_zone_name: freshness.freshness_tier === 'CURRENT' ? zoneName : null,
+        has_active_safe_zone: derived.has_active_safe_zone,
+        current_zone_name: derived.freshness_tier === 'CURRENT' && !freshness.is_low_confidence ? zoneName : null,
         last_known_zone_name: zoneName,
     };
 }

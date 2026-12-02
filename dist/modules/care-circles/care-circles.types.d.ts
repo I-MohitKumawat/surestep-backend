@@ -17,6 +17,12 @@ export type CaregiverRelationshipStatus = 'RELATIONSHIP_ESTABLISHED' | 'ACTIVE' 
 export interface CreateCareCircleDTO {
     name: string;
 }
+export interface SubmitJoinCapabilitiesDTO {
+    manageOwnRoutines?: boolean;
+    findCaregivers?: boolean;
+    can_manage_own_routines?: boolean;
+    can_find_caregivers?: boolean;
+}
 export interface ReviewJoinRequestDTO {
     decision: 'ACCEPTED' | 'REJECTED';
 }

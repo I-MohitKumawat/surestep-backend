@@ -9,6 +9,9 @@
 import { CanonicalPermissionName } from './care-circles.types';
 export declare class PermissionsService {
     private assertPatientsInCircle;
+    private assertCaregiverAssignmentsInCircle;
+    private getActorPermissionRows;
+    private assertActorRoutineScope;
     /**
      * Grant a canonical delegated permission to a Circle member.
      * Invariants (03-CARE-CIRCLE.md §9):

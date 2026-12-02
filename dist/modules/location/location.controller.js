@@ -60,6 +60,8 @@ const PingSchema = zod_1.z.object({
     battery_pct: zod_1.z.number().int().min(0).max(100).optional(),
     network_status: zod_1.z.string().optional(),
     recorded_at: zod_1.z.string().datetime(),
+    consent_granted: zod_1.z.boolean().optional(),
+    location_sharing_consent: zod_1.z.boolean().optional(),
 });
 const ObservationSchema = zod_1.z.object({
     lat: zod_1.z.number().min(-90).max(90),
@@ -72,6 +74,11 @@ const ObservationSchema = zod_1.z.object({
     recordedAt: zod_1.z.string().datetime().optional(),
     recorded_at: zod_1.z.string().datetime().optional(),
 });
+async function isPatientLocationSharingEnabled(patientId) {
+    const res = await config_1.default.query(`SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`, [patientId]);
+    const val = res.rows[0]?.location_sharing_enabled;
+    return val === undefined || val === null ? true : Boolean(val);
+}
 async function recordObservation(req, res) {
     // Identity invariant: observations are emitted by the Patient's own device.
     // A caller may never nominate another Patient's UUID.
@@ -81,6 +88,11 @@ async function recordObservation(req, res) {
     const patientId = req.params.patientId ?? req.user.id;
     if (patientId !== req.user.id) {
         throw new AppError_1.AppError('OBSERVATION_SELF_ONLY', 'Location observations may only be submitted for the authenticated Patient', 403);
+    }
+    const sharingEnabled = await isPatientLocationSharingEnabled(patientId);
+    if (!sharingEnabled) {
+        (0, response_1.ok)(res, { skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+        return;
     }
     const body = ObservationSchema.parse(req.body);
     const { authoritativeSafeZonesService } = await Promise.resolve().then(() => __importStar(require('./authoritative-safe-zones.service')));
@@ -98,6 +110,11 @@ async function recordObservation(req, res) {
 async function ping(req, res) {
     const data = PingSchema.parse(req.body);
     if (req.user.role === 'PATIENT') {
+        const sharingEnabled = await isPatientLocationSharingEnabled(req.user.id);
+        if (!sharingEnabled) {
+            (0, response_1.ok)(res, { skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+            return;
+        }
         const ping = await svc.recordPing(req.user.id, data);
         // Fire authoritative Safe Zone evaluation and awareness asynchronously
         setImmediate(async () => {
@@ -116,7 +133,7 @@ async function ping(req, res) {
             }
             try {
                 await (0, awareness_service_1.evaluateAwareness)(req.user.id, data.lat, data.lng, data.speed_kmh ?? 0, data.accuracy_m, // GPS confidence filter
-                data.battery_pct, data.network_status);
+                data.battery_pct, data.network_status, data.recorded_at);
             }
             catch (e) {
                 console.error('[Awareness eval error]', e);
@@ -125,7 +142,16 @@ async function ping(req, res) {
         (0, response_1.created)(res, { ping });
     }
     else {
-        // Caregiver or Family
+        // Caregiver or Family location sharing requires explicit per-session/per-payload consent
+        const explicitConsent = data.consent_granted === true || data.location_sharing_consent === true;
+        if (!explicitConsent) {
+            (0, response_1.ok)(res, {
+                skipped: true,
+                sharing_enabled: false,
+                reason: 'EXPLICIT_CONSENT_REQUIRED',
+            });
+            return;
+        }
         await svc.upsertUserLocation(req.user.id, data);
         // Resolve canonically associated patients for broadcasting
         let patientIds = [];
@@ -179,6 +205,11 @@ async function ping(req, res) {
 async function batchSync(req, res) {
     const pings = zod_1.z.array(PingSchema).max(200).parse(req.body);
     if (req.user.role === 'PATIENT') {
+        const sharingEnabled = await isPatientLocationSharingEnabled(req.user.id);
+        if (!sharingEnabled) {
+            (0, response_1.ok)(res, { synced: 0, skipped: true, sharing_enabled: false, reason: 'LOCATION_SHARING_DISABLED' });
+            return;
+        }
         // Sort oldest-first for correct sequential awareness evaluation
         const sorted = [...pings].sort((a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime());
         const saved = [];
@@ -191,7 +222,7 @@ async function batchSync(req, res) {
             const last = sorted[sorted.length - 1];
             setImmediate(async () => {
                 try {
-                    await (0, awareness_service_1.evaluateAwareness)(req.user.id, last.lat, last.lng, last.speed_kmh ?? 0, last.accuracy_m, last.battery_pct, last.network_status);
+                    await (0, awareness_service_1.evaluateAwareness)(req.user.id, last.lat, last.lng, last.speed_kmh ?? 0, last.accuracy_m, last.battery_pct, last.network_status, last.recorded_at);
                 }
                 catch (e) {
                     console.error('[Batch awareness eval error]', e);
@@ -201,8 +232,18 @@ async function batchSync(req, res) {
         (0, response_1.created)(res, { synced: saved.length });
     }
     else {
-        // Caregiver or Family batch sync
-        const sorted = [...pings].sort((a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime());
+        // Caregiver or Family batch sync — only persist explicitly consented pings
+        const consentedPings = pings.filter((p) => p.consent_granted === true || p.location_sharing_consent === true);
+        if (consentedPings.length === 0) {
+            (0, response_1.ok)(res, {
+                synced: 0,
+                skipped: true,
+                sharing_enabled: false,
+                reason: 'EXPLICIT_CONSENT_REQUIRED',
+            });
+            return;
+        }
+        const sorted = [...consentedPings].sort((a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime());
         for (const p of sorted) {
             await svc.upsertUserLocation(req.user.id, p);
         }
@@ -257,11 +298,22 @@ async function batchSync(req, res) {
     }
 }
 async function getCurrentLocation(req, res) {
-    const location = await svc.getCurrentLocation(req.params.patientId);
-    (0, response_1.ok)(res, { location });
+    const isPatientSelf = req.user.id === req.params.patientId;
+    const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
+    if (!sharingEnabled && !isPatientSelf) {
+        (0, response_1.ok)(res, { location: null, sharing_enabled: false });
+        return;
+    }
+    const location = await svc.getCurrentLocation(req.params.patientId, isPatientSelf);
+    (0, response_1.ok)(res, { location, sharing_enabled: sharingEnabled });
 }
 async function requestLocationRefresh(req, res) {
     const { patientId } = req.params;
+    const sharingEnabled = await isPatientLocationSharingEnabled(patientId);
+    if (!sharingEnabled) {
+        (0, response_1.ok)(res, { skipped: true, sharing_enabled: false, message: 'Patient has disabled location sharing' });
+        return;
+    }
     // 1. WebSocket trigger
     try {
         const { io } = await Promise.resolve().then(() => __importStar(require('../../server')));
@@ -275,12 +327,31 @@ async function requestLocationRefresh(req, res) {
     (0, response_1.ok)(res, { message: 'Location refresh request dispatched' });
 }
 async function getTrail(req, res) {
+    const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
+    if (!sharingEnabled && req.user.id !== req.params.patientId) {
+        (0, response_1.ok)(res, { pings: [], has_more: false, next_cursor: null, sharing_enabled: false });
+        return;
+    }
     const { limit = '100', cursor } = req.query;
     const result = await svc.getLocationTrail(req.params.patientId, parseInt(limit), cursor);
-    (0, response_1.ok)(res, result);
+    (0, response_1.ok)(res, { ...result, sharing_enabled: sharingEnabled });
 }
 async function getCareCircleMap(req, res) {
+    const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
     const result = await svc.getCareCircleMapLocations(req.params.patientId);
-    (0, response_1.ok)(res, result);
+    if (!sharingEnabled && req.user.id !== req.params.patientId && result?.patient) {
+        (0, response_1.ok)(res, {
+            ...result,
+            sharing_enabled: false,
+            patient: {
+                ...result.patient,
+                lat: null,
+                lng: null,
+                recorded_at: null,
+            },
+        });
+        return;
+    }
+    (0, response_1.ok)(res, { ...result, sharing_enabled: sharingEnabled });
 }
 //# sourceMappingURL=location.controller.js.map

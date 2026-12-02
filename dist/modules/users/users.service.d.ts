@@ -30,6 +30,10 @@ export declare function upsertPatientProfile(userId: string, data: any): Promise
     communication_preferences: any;
     other_conditions: any;
     onboarding_source: any;
+    care_mode: any;
+    can_manage_own_routines: boolean;
+    can_find_caregivers: boolean;
+    location_sharing_enabled: boolean;
     takes_medication: any;
     medications: any;
     known_triggers: any;
@@ -60,6 +64,10 @@ export declare function getPatientProfile(patientId: string): Promise<{
     communication_preferences: any;
     other_conditions: any;
     onboarding_source: any;
+    care_mode: any;
+    can_manage_own_routines: boolean;
+    can_find_caregivers: boolean;
+    location_sharing_enabled: boolean;
     takes_medication: any;
     medications: any;
     known_triggers: any;
@@ -68,6 +76,17 @@ export declare function getPatientProfile(patientId: string): Promise<{
     cognitive_baseline_date: any;
     nimhans_patient_id: any;
     updated_at: any;
+}>;
+export declare function updatePatientCapabilities(userId: string, dto: {
+    can_manage_own_routines?: boolean;
+    can_find_caregivers?: boolean;
+    location_sharing_enabled?: boolean;
+}): Promise<{
+    care_mode: any;
+    can_manage_own_routines: boolean;
+    can_find_caregivers: boolean;
+    location_sharing_enabled: boolean;
+    onboarding_source: any;
 }>;
 export declare function upsertCaregiverProfile(userId: string, data: any): Promise<any>;
 export declare function getCaregiverProfile(caregiverId: string, requestingUserId?: string): Promise<any>;

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { authenticate, requireRoles } from '../../shared/middleware/authenticate';
 import { requireRelationship } from '../../shared/middleware/requireRelationship';
 import { asyncHandler, ok } from '../../shared/utils/response';
+import { AppError } from '../../shared/errors/AppError';
 import pool from '../../db/config';
 import { Request, Response } from 'express';
 
@@ -63,73 +64,31 @@ router.get('/family-digest/patient/:patientId',
   }),
 );
 
-// ─── Caregiver Weekly Summary ─────────────────────────────────────────────────
+// ─── Caregiver Weekly Summary (Deprecated legacy clinical telemetry route) ─────
 
 router.get('/caregiver-summary/patient/:patientId',
   requireRoles('CAREGIVER'),
   requireRelationship('patientId', ['CAREGIVER']),
-  asyncHandler(async (req: Request, res: Response) => {
-    const { patientId } = req.params;
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-    const since = sevenDaysAgo.toISOString().split('T')[0];
-
-    const [occurrences, alerts, sessions] = await Promise.all([
-      pool.query(
-        `SELECT status, COUNT(*) as count FROM routine_occurrences
-         WHERE patient_id = $1 AND scheduled_date >= $2 GROUP BY status`,
-        [patientId, since],
-      ),
-      pool.query(
-        `SELECT alert_type, status, COUNT(*) as count FROM safety_alerts
-         WHERE patient_id = $1 AND triggered_at::date >= $2 GROUP BY alert_type, status`,
-        [patientId, since],
-      ),
-      pool.query(
-        `SELECT game_type, AVG(score) as avg_score, COUNT(*) as count
-         FROM game_sessions WHERE patient_id = $1 AND played_at >= $2 GROUP BY game_type`,
-        [patientId, since],
-      ),
-    ]);
-
-    ok(res, {
-      summary: {
-        period: { from: since, to: new Date().toISOString().split('T')[0] },
-        task_completion: Object.fromEntries(occurrences.rows.map((r: any) => [r.status, parseInt(r.count)])),
-        alerts: alerts.rows,
-        cognitive_sessions: sessions.rows,
-      },
-    });
+  asyncHandler(async (_req: Request, _res: Response) => {
+    throw new AppError(
+      'ENDPOINT_DEPRECATED',
+      'Legacy cognitive/clinical caregiver summary endpoint is disabled. Historical data remains preserved.',
+      410,
+    );
   }),
 );
 
-// ─── Clinical Export (Doctor) ─────────────────────────────────────────────────
+// ─── Clinical Export (Disabled — exposed raw PII and retired clinical scores) ─
 
 router.get('/clinical-export/patient/:patientId',
   requireRoles('FAMILY'),
   requireRelationship('patientId', ['GUARDIAN']),
-  asyncHandler(async (req: Request, res: Response) => {
-    const { patientId } = req.params;
-
-    const [patient, assessments, sessions] = await Promise.all([
-      pool.query('SELECT u.*, pp.* FROM users u JOIN patient_profiles pp ON pp.user_id = u.id WHERE u.id = $1', [patientId]),
-      pool.query('SELECT * FROM cognitive_assessments WHERE patient_id = $1 ORDER BY period_start', [patientId]),
-      pool.query(
-        `SELECT gs.*, array_agg(json_build_object('metric_type', gm.metric_type, 'value', gm.value) ORDER BY gm.recorded_at) as metrics
-         FROM game_sessions gs LEFT JOIN game_metrics gm ON gm.session_id = gs.id
-         WHERE gs.patient_id = $1 GROUP BY gs.id ORDER BY gs.played_at DESC LIMIT 50`,
-        [patientId],
-      ),
-    ]);
-
-    ok(res, {
-      clinical_export: {
-        patient: patient.rows[0] ?? null,
-        assessments: assessments.rows,
-        game_sessions: sessions.rows,
-        exported_at: new Date().toISOString(),
-      },
-    });
+  asyncHandler(async (_req: Request, _res: Response) => {
+    throw new AppError(
+      'ENDPOINT_DEPRECATED',
+      'Legacy clinical export endpoint is disabled. Historical data remains preserved.',
+      410,
+    );
   }),
 );
 

@@ -128,9 +128,9 @@ async function mockQuery(sqlRaw, params = []) {
         });
         return { rows: rows.slice(0, 1).map((r) => ({ id: r.id })) };
     }
-    if (sql.includes("SELECT onboarding_source FROM patient_profiles")) {
+    if (sql.includes("FROM patient_profiles") && sql.includes("onboarding_source")) {
         const row = store.patientProfiles.get(params[0]);
-        return { rows: row ? [{ onboarding_source: row.onboarding_source }] : [] };
+        return { rows: row ? [{ onboarding_source: row.onboarding_source, care_mode: row.onboarding_source === 'FAMILY' ? 'ASSISTED' : 'SELF', can_manage_own_routines: row.onboarding_source !== 'FAMILY' }] : [] };
     }
     if (sql.includes("FROM patient_circle_associations pca") && sql.includes("role_in_circle != 'CAREGIVER'")) {
         const [patientId, userId] = params;

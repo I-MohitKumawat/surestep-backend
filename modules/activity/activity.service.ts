@@ -190,9 +190,10 @@ export class ActivityService {
     // 2. Completed Routines (non-clinical completion progress)
     if (want('ROUTINE') && patientIds.length > 0) {
       const routineRes = await pool.query(
-        `SELECT ro.id, ro.patient_id, ro.title, ro.scheduled_date, ro.scheduled_time,
+        `SELECT ro.id, ro.patient_id, rd.title, ro.scheduled_date, ro.scheduled_time,
                 ro.completed_at, u.name AS patient_name
          FROM routine_occurrences ro
+         JOIN routine_definitions rd ON rd.id = ro.routine_id
          JOIN users u ON u.id = ro.patient_id
          WHERE ro.patient_id = ANY($1::uuid[])
            AND ro.status = 'COMPLETED'

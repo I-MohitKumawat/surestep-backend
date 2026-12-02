@@ -46,7 +46,7 @@ const authenticate = async (req, res, next) => {
             const phoneResult = await config_1.default.query('SELECT * FROM users WHERE phone = $1 AND is_active = TRUE AND deleted_at IS NULL', [decodedPhone]);
             if (phoneResult.rows[0]) {
                 const existingUser = phoneResult.rows[0];
-                console.log(`[AuthMiddleware] Syncing firebase_uid for user ${existingUser.id} from ${existingUser.firebase_uid} to ${firebaseUid}`);
+                console.log(`[AuthMiddleware] Synced firebase_uid for user ${existingUser.id}`);
                 const updateRes = await config_1.default.query('UPDATE users SET firebase_uid = $1, updated_at = NOW() WHERE id = $2 RETURNING *', [firebaseUid, existingUser.id]);
                 result = updateRes;
             }

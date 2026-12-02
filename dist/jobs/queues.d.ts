@@ -12,6 +12,8 @@ import Bull from 'bull';
 export declare const orientationQueue: Bull.Queue<any>;
 export declare const routineSweepQueue: Bull.Queue<any>;
 export declare const careRequestExpiryQueue: Bull.Queue<any>;
+export declare const digestDailyQueue: Bull.Queue<any>;
+export declare const digestWeeklyQueue: Bull.Queue<any>;
 export declare function scheduleJobs(): Promise<void>;
 /**
  * Queue morning orientation for a specific patient.

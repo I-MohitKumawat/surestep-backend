@@ -72,11 +72,15 @@ async function validateDiscoveryAccess(user, targetPatientId) {
     }
     // 1. Patient requester checks
     if (role === 'PATIENT') {
-        // Check if patient was created by family (onboarding_source = 'FAMILY')
-        const profileRes = await config_1.default.query(`SELECT onboarding_source FROM patient_profiles WHERE user_id = $1`, [user.id]);
-        const onboardingSource = profileRes.rows[0]?.onboarding_source;
-        if (onboardingSource === 'FAMILY') {
-            throw new AppError_1.AppError('DISCOVERY_MANAGED_BY_FAMILY', 'Care discovery for this patient is managed by their family care circle.', 403);
+        const profileRes = await config_1.default.query(`SELECT onboarding_source, can_find_caregivers FROM patient_profiles WHERE user_id = $1`, [user.id]);
+        const profile = profileRes.rows[0];
+        const canFindCaregivers = profile
+            ? (profile.can_find_caregivers !== undefined && profile.can_find_caregivers !== null
+                ? Boolean(profile.can_find_caregivers)
+                : profile.onboarding_source !== 'FAMILY')
+            : false;
+        if (!canFindCaregivers) {
+            throw new AppError_1.AppError('DISCOVERY_MANAGED_BY_FAMILY', 'Caregiver discovery for this patient is currently managed by their care circle.', 403);
         }
         // Patient may target self or omit targetPatientId (resolves to self)
         if (targetPatientId && targetPatientId !== user.id) {

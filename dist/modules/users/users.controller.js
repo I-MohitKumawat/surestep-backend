@@ -37,6 +37,7 @@ exports.UpsertPatientProfileSchema = void 0;
 exports.getMe = getMe;
 exports.updateMe = updateMe;
 exports.upsertPatientProfile = upsertPatientProfile;
+exports.updatePatientCapabilities = updatePatientCapabilities;
 exports.getPatientProfile = getPatientProfile;
 exports.upsertCaregiverProfile = upsertCaregiverProfile;
 exports.getCaregiverProfile = getCaregiverProfile;
@@ -127,6 +128,40 @@ async function upsertPatientProfile(req, res) {
     }
     const profile = await svc.upsertPatientProfile(req.user.id, parsed.data);
     (0, response_1.ok)(res, { profile });
+}
+const UpdatePatientCapabilitiesSchema = zod_1.z
+    .object({
+    can_manage_own_routines: zod_1.z.boolean().optional(),
+    manageOwnRoutines: zod_1.z.boolean().optional(),
+    can_find_caregivers: zod_1.z.boolean().optional(),
+    findCaregivers: zod_1.z.boolean().optional(),
+    location_sharing_enabled: zod_1.z.boolean().optional(),
+    locationSharingEnabled: zod_1.z.boolean().optional(),
+})
+    .strict();
+async function updatePatientCapabilities(req, res) {
+    if (req.user.role !== 'PATIENT') {
+        throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Only patients may update their capability settings', 403);
+    }
+    const parsed = UpdatePatientCapabilitiesSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+        const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid capability update';
+        throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
+    }
+    const canManageOwnRoutines = parsed.data.can_manage_own_routines ?? parsed.data.manageOwnRoutines;
+    const canFindCaregivers = parsed.data.can_find_caregivers ?? parsed.data.findCaregivers;
+    const locationSharingEnabled = parsed.data.location_sharing_enabled ?? parsed.data.locationSharingEnabled;
+    if (canManageOwnRoutines === undefined &&
+        canFindCaregivers === undefined &&
+        locationSharingEnabled === undefined) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'No capability setting provided', 422);
+    }
+    const capabilities = await svc.updatePatientCapabilities(req.user.id, {
+        can_manage_own_routines: canManageOwnRoutines,
+        can_find_caregivers: canFindCaregivers,
+        location_sharing_enabled: locationSharingEnabled,
+    });
+    (0, response_1.ok)(res, { capabilities });
 }
 async function getPatientProfile(req, res) {
     const profile = await svc.getPatientProfile(req.params.id);

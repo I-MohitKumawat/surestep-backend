@@ -10,7 +10,7 @@ export declare function recordPing(patientId: string, data: {
     recorded_at: string;
     is_offline_sync?: boolean;
 }): Promise<any>;
-export declare function getCurrentLocation(patientId: string): Promise<any>;
+export declare function getCurrentLocation(patientId: string, isPatientSelf?: boolean): Promise<any>;
 export declare function getLocationTrail(patientId: string, limit?: number, cursor?: string): Promise<{
     pings: any[];
     has_more: boolean;

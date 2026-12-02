@@ -412,10 +412,12 @@ async function main() {
     const cgJoin = (await reqJson(apiBase, 'POST', `/care-circles/invitations/${invCgRes.json.data.invitation.code}/join`, tokCgAssigned, {})).json.data;
     assert.equal((await reqJson(apiBase, 'POST', `/care-circles/${famCircleId}/join-requests/${cgJoin.id}/review`, tokFamOwner, { decision: 'ACCEPTED' })).status, 200);
 
-    const relList = await reqJson(apiBase, 'GET', `/care-circles/${famCircleId}/caregivers`, tokFamOwner);
-    const cgRelList = relList.json.data?.relationships ?? relList.json.data ?? [];
-    const cgRel = cgRelList.find((r: any) => r.caregiver_id === cgAssigned.id);
-    assert.ok(cgRel);
+    const estRelRes = await reqJson(apiBase, 'POST', `/care-circles/${famCircleId}/caregivers`, tokFamOwner, {
+      caregiverId: cgAssigned.id,
+    });
+    assert.equal(estRelRes.status, 201);
+    const cgRel = estRelRes.json.data;
+    assert.ok(cgRel?.id);
 
     assert.equal((await reqJson(apiBase, 'POST', `/care-circles/${famCircleId}/caregivers/${cgRel.id}/assignments`, tokFamOwner, {
       patientId: pIndep.id,
@@ -452,6 +454,15 @@ async function main() {
       monitoredPatientIds: [pIndep.id],
     });
     assert.equal(szRes.status, 201);
+
+    const pingObs = await reqJson(apiBase, 'POST', '/location/ping', tokPatientIndep, {
+      lat: 12.9716,
+      lng: 77.5946,
+      accuracy_m: 10,
+      recorded_at: new Date(Date.now() - 2000).toISOString(),
+    });
+    assert.equal(pingObs.status, 201);
+    await new Promise((r) => setTimeout(r, 150));
 
     const breachObs = await reqJson(apiBase, 'POST', `/location/patient/${pIndep.id}/observations`, tokPatientIndep, {
       lat: 13.02,

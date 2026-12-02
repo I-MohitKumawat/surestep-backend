@@ -46,24 +46,30 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.careRequestExpiryQueue = exports.routineSweepQueue = exports.orientationQueue = void 0;
+exports.digestWeeklyQueue = exports.digestDailyQueue = exports.careRequestExpiryQueue = exports.routineSweepQueue = exports.orientationQueue = void 0;
 exports.scheduleJobs = scheduleJobs;
 exports.queueOrientationForPatient = queueOrientationForPatient;
 const bull_1 = __importDefault(require("bull"));
 const config_1 = __importDefault(require("../db/config"));
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+const JOB_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Kolkata';
+function getLocalDateYYYYMMDD(date = new Date()) {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: JOB_TIMEZONE }).format(date);
+}
 const opts = { redis: REDIS_URL };
 // ─── Queue Definitions ────────────────────────────────────────────────────────
 exports.orientationQueue = new bull_1.default('daily-orientation', opts);
 exports.routineSweepQueue = new bull_1.default('routine-sweep', opts);
 exports.careRequestExpiryQueue = new bull_1.default('care-request-expiry', opts);
+exports.digestDailyQueue = new bull_1.default('family-digest-daily', opts);
+exports.digestWeeklyQueue = new bull_1.default('family-digest-weekly', opts);
 // ─── Processors ───────────────────────────────────────────────────────────────
 /** Daily orientation: queue a SCHEDULED voice message for each active patient */
 exports.orientationQueue.process(async (job) => {
     const { patientId } = job.data;
     console.log(`[orientation] Processing patient ${patientId}`);
     // Check: hasn't had orientation today yet
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalDateYYYYMMDD();
     const alreadySent = await config_1.default.query(`SELECT id FROM voice_messages
      WHERE patient_id = $1 AND trigger_type = 'SCHEDULED'
        AND created_at::date = $2 LIMIT 1`, [patientId, today]);
@@ -108,12 +114,23 @@ exports.careRequestExpiryQueue.process(async (_job) => {
         throw err;
     }
 });
+/** Digest queues: non-clinical daily and weekly family summary updates */
+exports.digestDailyQueue.process(async () => {
+    const { runDigestSweep } = await Promise.resolve().then(() => __importStar(require('../modules/notifications/notification.service')));
+    return runDigestSweep('DAILY');
+});
+exports.digestWeeklyQueue.process(async () => {
+    const { runDigestSweep } = await Promise.resolve().then(() => __importStar(require('../modules/notifications/notification.service')));
+    return runDigestSweep('WEEKLY');
+});
 // ─── Schedule Jobs ────────────────────────────────────────────────────────────
 async function scheduleJobs() {
     // Clear previous repeatable schedules before re-registering
     await Promise.all([
         exports.routineSweepQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
         exports.careRequestExpiryQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
+        exports.digestDailyQueue.removeRepeatable({ cron: '0 20 * * *', tz: 'Asia/Kolkata' }),
+        exports.digestWeeklyQueue.removeRepeatable({ cron: '0 20 * * 0', tz: 'Asia/Kolkata' }),
     ]).catch(() => { });
     // In V1 authoritative architecture: routine occurrence materialization and
     // state sweeps run every 15 minutes; care requests expire after 48h (Workflow 05 §4).
@@ -126,8 +143,16 @@ async function scheduleJobs() {
             repeat: { cron: '*/15 * * * *', tz: 'Asia/Kolkata' },
             jobId: 'routine-sweep-repeat',
         }),
+        exports.digestDailyQueue.add({}, {
+            repeat: { cron: '0 20 * * *', tz: 'Asia/Kolkata' },
+            jobId: 'family-digest-daily-repeat',
+        }),
+        exports.digestWeeklyQueue.add({}, {
+            repeat: { cron: '0 20 * * 0', tz: 'Asia/Kolkata' },
+            jobId: 'family-digest-weekly-repeat',
+        }),
     ]);
-    console.log('[Jobs] Canonical background job queues scheduled (routine sweep + care request expiry)');
+    console.log('[Jobs] Canonical background job queues scheduled (routine sweep, care request expiry, daily/weekly digests)');
 }
 /**
  * Queue morning orientation for a specific patient.
@@ -135,7 +160,7 @@ async function scheduleJobs() {
  */
 async function queueOrientationForPatient(patientId) {
     await exports.orientationQueue.add({ patientId }, {
-        jobId: `orientation:${patientId}:${new Date().toISOString().split('T')[0]}`,
+        jobId: `orientation:${patientId}:${getLocalDateYYYYMMDD()}`,
         removeOnComplete: true,
         removeOnFail: false,
     });
@@ -144,4 +169,6 @@ async function queueOrientationForPatient(patientId) {
 exports.orientationQueue.on('failed', (job, err) => console.error(`[orientation:failed] ${job.id}`, err));
 exports.routineSweepQueue.on('failed', (job, err) => console.error(`[routineSweep:failed] ${job.id}`, err));
 exports.careRequestExpiryQueue.on('failed', (job, err) => console.error(`[careRequestExpiry:failed] ${job.id}`, err));
+exports.digestDailyQueue.on('failed', (job, err) => console.error(`[digestDaily:failed] ${job.id}`, err));
+exports.digestWeeklyQueue.on('failed', (job, err) => console.error(`[digestWeekly:failed] ${job.id}`, err));
 //# sourceMappingURL=queues.js.map

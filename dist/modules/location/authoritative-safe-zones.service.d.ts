@@ -81,6 +81,13 @@ export declare class AuthoritativeSafeZonesService {
         freshnessTier: "CURRENT";
         monitoringActive: boolean;
         breachAlertGenerated: boolean;
+        reason: string;
+        triggeredAlerts?: undefined;
+    } | {
+        observation: any;
+        freshnessTier: "CURRENT";
+        monitoringActive: boolean;
+        breachAlertGenerated: boolean;
         triggeredAlerts: any[];
         reason?: undefined;
     }>;

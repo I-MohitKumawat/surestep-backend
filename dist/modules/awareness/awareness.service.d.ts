@@ -11,8 +11,11 @@
  *  - FCM push sent to caregivers on BREACH / CRITICAL / APPROACHING / SOS
  *  - WebSocket state:change emitted to patient room after state upsert
  */
-export declare function evaluateAwareness(patientId: string, lat: number, lng: number, speed_kmh: number, accuracy_m?: number, battery_pct?: number, network_status?: string): Promise<void>;
+export declare function evaluateAwareness(patientId: string, lat: number, lng: number, speed_kmh: number, accuracy_m?: number, battery_pct?: number, network_status?: string, recorded_at?: string): Promise<void>;
 export declare function updateEngagement(patientId: string, state: string): Promise<void>;
-export declare function getPatientState(patientId: string): Promise<any>;
+export declare function getPatientState(patientId: string, actor?: {
+    id: string;
+    role: string;
+}): Promise<any>;
 export declare function getAllPatientStates(caregiverId: string): Promise<any[]>;
 //# sourceMappingURL=awareness.service.d.ts.map

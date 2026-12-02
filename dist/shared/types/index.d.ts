@@ -54,6 +54,12 @@ export interface CareContext {
         hasCaregiverProfile: boolean;
         hasFamilyProfile: boolean;
         patientOnboardingSource?: 'SELF' | 'FAMILY' | string | null;
+        patientCareMode?: 'SELF' | 'ASSISTED' | null;
+        canManageOwnRoutines?: boolean | null;
+        canFindCaregivers?: boolean | null;
+        locationSharingEnabled?: boolean | null;
+        hasActiveCareCircle?: boolean;
+        profileSubmitted?: boolean;
     };
 }
 export interface UserMeResult {
@@ -75,6 +81,10 @@ export interface PatientProfile {
     cognitive_baseline_date?: string;
     nimhans_patient_id?: string;
     onboarding_source?: 'SELF' | 'FAMILY';
+    care_mode?: 'SELF' | 'ASSISTED';
+    can_manage_own_routines?: boolean;
+    can_find_caregivers?: boolean;
+    location_sharing_enabled?: boolean;
     updated_at: string;
 }
 export interface CaregiverProfile {

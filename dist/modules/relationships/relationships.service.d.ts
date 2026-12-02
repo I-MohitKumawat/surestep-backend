@@ -7,10 +7,15 @@ export declare function getMyPatients(caregiverId: string): Promise<any[]>;
  */
 export declare function getMyCaregivers(patientId: string): Promise<any[]>;
 /**
- * Members of the Patient's active Care Circle. For a FAMILY caller the
- * Patient is resolved from their Circle participation.
+ * Caller-authorized caregiver connections across all active Care Circles the Family user
+ * belongs to. Explicitly separates relationship membership from patient assignments.
  */
-export declare function getMyFamily(userId: string, role: string): Promise<any[]>;
+export declare function getMyCircleCaregivers(familyUserId: string): Promise<any[]>;
+/**
+ * Members of the Patient's active Care Circle. When `requestedPatientId` is supplied,
+ * returns members of the Circle coordinating that specific patient (after caller check).
+ */
+export declare function getMyFamily(userId: string, role: string, requestedPatientId?: string): Promise<any[]>;
 /**
  * Caregiver discovery search. Delegates to the canonical discovery service;
  * phone/email are never exposed.

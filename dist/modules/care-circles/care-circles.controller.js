@@ -184,8 +184,17 @@ class CareCirclesController {
         try {
             const code = req.params.code;
             const applicantId = req.user.id;
-            const joinRequest = await invitations_service_1.invitationsService.submitJoinRequest(code, applicantId);
+            const joinRequest = await invitations_service_1.invitationsService.submitJoinRequest(code, applicantId, req.body);
             res.status(201).json({ success: true, data: joinRequest });
+        }
+        catch (err) {
+            next(err);
+        }
+    }
+    async getMyPendingJoinRequests(req, res, next) {
+        try {
+            const requests = await invitations_service_1.invitationsService.listMyPendingJoinRequests(req.user.id);
+            res.json({ success: true, data: requests });
         }
         catch (err) {
             next(err);
@@ -257,7 +266,7 @@ class CareCirclesController {
         try {
             const code = req.body?.code || req.params?.code;
             const applicantId = req.user.id;
-            const joinRequest = await invitations_service_1.invitationsService.submitJoinRequest(code, applicantId);
+            const joinRequest = await invitations_service_1.invitationsService.submitJoinRequest(code, applicantId, req.body);
             res.status(201).json({ success: true, data: joinRequest });
         }
         catch (err) {

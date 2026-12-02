@@ -40,19 +40,25 @@ exports.myPatients = myPatients;
 exports.myCaregivers = myCaregivers;
 exports.myFamily = myFamily;
 exports.searchCaregivers = searchCaregivers;
+const zod_1 = require("zod");
 const response_1 = require("../../shared/utils/response");
 const AppError_1 = require("../../shared/errors/AppError");
 const svc = __importStar(require("./relationships.service"));
 const config_1 = __importDefault(require("../../db/config"));
+const UuidSchema = zod_1.z.string().uuid();
 async function myPatients(req, res) {
     const patients = await svc.getMyPatients(req.user.id);
     (0, response_1.ok)(res, { patients });
 }
 async function myCaregivers(req, res) {
-    let patientId = req.user.id;
     if (req.user.role === 'FAMILY') {
-        const qPatientId = req.query.patientId;
+        const qPatientId = typeof req.query.patientId === 'string' && req.query.patientId.trim()
+            ? req.query.patientId.trim()
+            : undefined;
         if (qPatientId) {
+            if (!UuidSchema.safeParse(qPatientId).success) {
+                throw new AppError_1.AppError('VALIDATION_ERROR', 'patientId must be a valid UUID', 422);
+            }
             const membership = await config_1.default.query(`SELECT pca.patient_id
          FROM patient_circle_associations pca
          JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
@@ -63,25 +69,37 @@ async function myCaregivers(req, res) {
             if (!membership.rows[0]) {
                 throw new AppError_1.AppError('UNAUTHORIZED', 'You are not a member of the Circle associated with this Patient', 403);
             }
-            patientId = qPatientId;
+            const caregivers = await svc.getMyCaregivers(qPatientId);
+            (0, response_1.ok)(res, { caregivers });
+            return;
         }
-        else {
-            const defaultCircle = await config_1.default.query(`SELECT pca.patient_id
-         FROM patient_circle_associations pca
-         JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
-         LEFT JOIN care_circle_members m ON m.circle_id = c.id AND m.user_id = $1
-         WHERE c.owner_id = $1 OR m.user_id = $1
-         ORDER BY pca.associated_at DESC
-         LIMIT 1`, [req.user.id]);
-            if (defaultCircle.rows[0])
-                patientId = defaultCircle.rows[0].patient_id;
-        }
+        const caregivers = await svc.getMyCircleCaregivers(req.user.id);
+        (0, response_1.ok)(res, { caregivers });
+        return;
     }
-    const caregivers = await svc.getMyCaregivers(patientId);
+    const caregivers = await svc.getMyCaregivers(req.user.id);
     (0, response_1.ok)(res, { caregivers });
 }
 async function myFamily(req, res) {
-    const family = await svc.getMyFamily(req.user.id, req.user.role);
+    const qPatientId = typeof req.query.patientId === 'string' && req.query.patientId.trim()
+        ? req.query.patientId.trim()
+        : undefined;
+    if (qPatientId && req.user.role === 'PATIENT' && qPatientId !== req.user.id) {
+        throw new AppError_1.AppError('UNAUTHORIZED', 'Not authorized to view family for another patient', 403);
+    }
+    if (qPatientId && req.user.role !== 'PATIENT') {
+        const membership = await config_1.default.query(`SELECT pca.patient_id
+       FROM patient_circle_associations pca
+       JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
+       LEFT JOIN care_circle_members m ON m.circle_id = c.id AND m.user_id = $2
+       WHERE pca.patient_id = $1
+         AND (c.owner_id = $2 OR m.id IS NOT NULL)
+       LIMIT 1`, [qPatientId, req.user.id]);
+        if (!membership.rows[0]) {
+            throw new AppError_1.AppError('UNAUTHORIZED', 'You are not a member of the Circle associated with this Patient', 403);
+        }
+    }
+    const family = await svc.getMyFamily(req.user.id, req.user.role, qPatientId);
     (0, response_1.ok)(res, { family });
 }
 async function searchCaregivers(req, res) {

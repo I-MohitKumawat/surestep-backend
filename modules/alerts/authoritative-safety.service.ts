@@ -166,20 +166,27 @@ export class AuthoritativeSafetyService {
     const storedLat = sharingEnabled && hasCoords ? Number(lat) : null;
     const storedLng = sharingEnabled && hasCoords ? Number(lng) : null;
 
-    const dedupKey = `SOS_${patientId}_${Math.floor(Date.now() / 60000)}`;
+    const bucket = Math.floor(Date.now() / 60000);
+    const dedupKey = `SOS_${patientId}_${bucket}`;
 
-    const alertRes = await pool.query(
-      `INSERT INTO safety_alerts (
+    const insertSql = `INSERT INTO safety_alerts (
          circle_id, patient_id, alert_type, status, trigger_lat, trigger_lng, dedup_key
        ) VALUES ($1, $2, 'SOS_MANUAL', 'TRIGGERED', $3, $4, $5)
        ON CONFLICT (dedup_key)
        DO UPDATE SET trigger_lat = COALESCE(EXCLUDED.trigger_lat, safety_alerts.trigger_lat),
                      trigger_lng = COALESCE(EXCLUDED.trigger_lng, safety_alerts.trigger_lng)
-       RETURNING *`,
-      [circleId, patientId, storedLat, storedLng, dedupKey]
-    );
+       RETURNING *`;
 
-    const alert = alertRes.rows[0];
+    let alertRes = await pool.query(insertSql, [circleId, patientId, storedLat, storedLng, dedupKey]);
+    let alert = alertRes.rows[0];
+
+    // If a prior SOS in the same 60-second bucket was already RESOLVED, never return
+    // the closed incident — open a fresh SOS alert with a unique occurrence key.
+    if (alert?.status === 'RESOLVED') {
+      const freshDedupKey = `SOS_${patientId}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      alertRes = await pool.query(insertSql, [circleId, patientId, storedLat, storedLng, freshDedupKey]);
+      alert = alertRes.rows[0];
+    }
     const patientRoomAlert = sanitizeAlertRow(alert, Boolean(sharingEnabled && storedLat !== null));
     const circleRoomAlert = sanitizeAlertRow(alert, false);
 
@@ -584,7 +591,9 @@ export class AuthoritativeSafetyService {
           locationState:
             !sharingEnabled || freshness.freshness_tier === 'UNAVAILABLE'
               ? 'NO_SIGNAL'
-              : (prevState?.location_state ?? null),
+              : latestPing
+                ? (prevState?.location_state === 'MOVING' ? 'MOVING' : 'STATIONARY_KNOWN')
+                : (prevState?.location_state ?? null),
           sosActive: remainingOpenSos > 0,
           openAlertsCount: remainingOpenAlerts,
           confirmedInside: geofenceEval?.confirmedInside,

@@ -102,6 +102,11 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     const u = store.users.get(params[0]);
     return { rows: u ? [{ role: u.role }] : [] };
   }
+  if (sql.startsWith('UPDATE users SET ')) {
+    const u = store.users.get(params[0]);
+    if (u && sql.includes('onboarding_complete = TRUE')) u.onboarding_complete = true;
+    return { rows: u ? [{ ...u }] : [], rowCount: u ? 1 : 0 };
+  }
   if (sql.includes('FROM users u LEFT JOIN patient_profiles pp ON pp.user_id = u.id WHERE u.id = $1')) {
     const u = store.users.get(params[0]);
     if (!u) return { rows: [] };

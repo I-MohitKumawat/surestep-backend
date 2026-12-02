@@ -44,6 +44,12 @@ export declare class CareCirclesService {
      */
     private detachPatientFromSafeZones;
     /**
+     * Restore safe post-circle capabilities for a departing/removed Patient:
+     *  - SELF-onboarded patients return to independent care_mode = 'SELF' with both capabilities restored.
+     *  - FAMILY-onboarded assisted patients do NOT auto-escalate self-CRUD or discovery without approval.
+     */
+    private restoreCapabilitiesOnCircleExit;
+    /**
      * List members of a Care Circle with their user profile info and granted canonical permissions.
      */
     getCircleMembers(circleId: string): Promise<any[]>;

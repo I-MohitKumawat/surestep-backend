@@ -19,6 +19,7 @@ router.get('/my', authenticate_1.authenticate, care_circles_controller_1.careCir
 router.get('/invitations/:code', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.getInvitation);
 router.post('/invitations/:code/join', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.submitJoinRequest);
 router.post('/invitations/redeem', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.redeemInvitation);
+router.get('/join-requests/my-pending', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.getMyPendingJoinRequests);
 // ─── 3. Specific Circle Operations ────────────────────────────────────────────
 router.get('/:circleId', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleMembership)('circleId'), care_circles_controller_1.careCirclesController.getCircle);
 router.patch('/:circleId', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleOwner)('circleId'), care_circles_controller_1.careCirclesController.updateCircleName);

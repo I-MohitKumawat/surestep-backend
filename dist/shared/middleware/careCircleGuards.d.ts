@@ -80,4 +80,10 @@ export declare function requireAlertResolutionAuthority(circleIdParam?: string):
  *   Arbitrary Circle members without the permission receive 403.
  */
 export declare function requirePatientMemoryManagementAuthority(patientIdParam?: string): (req: Request, _res: Response, next: NextFunction) => Promise<void>;
+/**
+ * Voluntary patient activity recording guard.
+ * Both self-managed and assisted patients sign in as PATIENT with user.id === patientId.
+ * Family members, caregivers, and other patients cannot fabricate attempts on a patient's behalf.
+ */
+export declare function requirePatientActivityOwner(patientIdParam?: string): (req: Request, _res: Response, next: NextFunction) => Promise<void>;
 //# sourceMappingURL=careCircleGuards.d.ts.map

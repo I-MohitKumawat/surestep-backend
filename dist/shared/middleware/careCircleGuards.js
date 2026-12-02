@@ -25,6 +25,7 @@ exports.requireOccurrenceSignOffAuthority = requireOccurrenceSignOffAuthority;
 exports.requireSafeZoneManagementAuthority = requireSafeZoneManagementAuthority;
 exports.requireAlertResolutionAuthority = requireAlertResolutionAuthority;
 exports.requirePatientMemoryManagementAuthority = requirePatientMemoryManagementAuthority;
+exports.requirePatientActivityOwner = requirePatientActivityOwner;
 require("../../shared/types");
 const config_1 = __importDefault(require("../../db/config"));
 const AppError_1 = require("../errors/AppError");
@@ -242,10 +243,17 @@ async function assertRoutineDefinitionAuthority(user, patientId) {
         if (user.id !== patientId) {
             throw new AppError_1.AppError('CARE_PLAN_ADMIN_FORBIDDEN', 'Only authorized Family Members can administer routine configurations', 403);
         }
-        const profileRes = await config_1.default.query(`SELECT onboarding_source FROM patient_profiles WHERE user_id = $1`, [user.id]);
-        const onboardingSource = profileRes.rows[0]?.onboarding_source;
-        if (onboardingSource === 'FAMILY') {
-            throw new AppError_1.AppError('ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN', 'Assisted patients cannot manage routine configurations. Routines must be administered by family care circle members.', 403);
+        const profileRes = await config_1.default.query(`SELECT onboarding_source, care_mode, can_manage_own_routines
+       FROM patient_profiles
+       WHERE user_id = $1`, [user.id]);
+        const profile = profileRes.rows[0];
+        const canManageOwnRoutines = profile
+            ? (profile.can_manage_own_routines !== undefined && profile.can_manage_own_routines !== null
+                ? Boolean(profile.can_manage_own_routines)
+                : profile.onboarding_source !== 'FAMILY')
+            : false;
+        if (!canManageOwnRoutines) {
+            throw new AppError_1.AppError('ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN', 'Routine configuration is currently managed by your care circle. You can still view and complete your daily routines.', 403);
         }
         return;
     }
@@ -448,8 +456,9 @@ function requirePatientMemoryManagementAuthority(patientIdParam = 'patientId') {
             if (!patientId || !user) {
                 throw new AppError_1.AppError('UNAUTHORIZED', 'Authentication and Patient context required', 401);
             }
-            // Memory management is delegated Circle authority; Patient accounts never hold it.
-            if (user.role === 'PATIENT') {
+            // Memory management is delegated Care Circle family authority;
+            // Patient and Caregiver accounts never hold memory management authority.
+            if (user.role === 'PATIENT' || user.role === 'CAREGIVER') {
                 throw new AppError_1.AppError('MEMORY_MANAGEMENT_FORBIDDEN', 'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories', 403);
             }
             // Check Care Circle membership and permissions
@@ -476,6 +485,29 @@ function requirePatientMemoryManagementAuthority(patientIdParam = 'patientId') {
                 throw new AppError_1.AppError('MEMORY_MANAGEMENT_FORBIDDEN', 'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories', 403);
             }
             throw new AppError_1.AppError('MEMORY_MANAGEMENT_FORBIDDEN', 'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories', 403);
+        }
+        catch (err) {
+            next(err);
+        }
+    };
+}
+/**
+ * Voluntary patient activity recording guard.
+ * Both self-managed and assisted patients sign in as PATIENT with user.id === patientId.
+ * Family members, caregivers, and other patients cannot fabricate attempts on a patient's behalf.
+ */
+function requirePatientActivityOwner(patientIdParam = 'patientId') {
+    return async (req, _res, next) => {
+        try {
+            const patientId = req.params[patientIdParam] || req.body?.[patientIdParam];
+            const user = req.user;
+            if (!patientId || !user) {
+                throw new AppError_1.AppError('UNAUTHORIZED', 'Authentication and Patient context required', 401);
+            }
+            if (user.role === 'PATIENT' && user.id === patientId) {
+                return next();
+            }
+            throw new AppError_1.AppError('NOT_AUTHORIZED_FOR_PATIENT', 'Only the signed-in Patient may record their own voluntary activity attempts', 403);
         }
         catch (err) {
             next(err);

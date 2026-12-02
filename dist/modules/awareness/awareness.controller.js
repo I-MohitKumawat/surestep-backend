@@ -39,7 +39,10 @@ exports.updateEngagement = updateEngagement;
 const response_1 = require("../../shared/utils/response");
 const svc = __importStar(require("./awareness.service"));
 async function getPatientState(req, res) {
-    const state = await svc.getPatientState(req.params.patientId);
+    const state = await svc.getPatientState(req.params.patientId, {
+        id: req.user.id,
+        role: req.user.role,
+    });
     (0, response_1.ok)(res, { state });
 }
 async function getAllStates(req, res) {

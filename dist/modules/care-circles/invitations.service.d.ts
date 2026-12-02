@@ -6,7 +6,7 @@
  *   - docs/architecture/TARGET_ARCHITECTURE.md (Sections 3.2, 5.4)
  *   - docs/workflows/03-CARE-CIRCLE.md (Sections 2, 3, 4, 5, 6, 7)
  */
-import { ReviewJoinRequestDTO } from './care-circles.types';
+import { ReviewJoinRequestDTO, SubmitJoinCapabilitiesDTO } from './care-circles.types';
 export declare class InvitationsService {
     /**
      * Generates a 6-digit numeric invitation code with a 72-hour TTL.
@@ -69,12 +69,13 @@ export declare class InvitationsService {
      *   - Applicant must not already belong to an active Circle.
      *   - Duplicate pending requests rejected by idx_uq_pending_circle_join_request.
      */
-    submitJoinRequest(code: string, applicantUserId: string): Promise<any>;
+    submitJoinRequest(code: string, applicantUserId: string, capabilities?: SubmitJoinCapabilitiesDTO): Promise<any>;
     /**
      * List pending join requests for a Care Circle.
      * Actor must be Circle Owner or hold 'Manage Member Permissions'.
      */
     listPendingJoinRequests(circleId: string, actorId: string): Promise<any[]>;
+    listMyPendingJoinRequests(userId: string): Promise<any[]>;
     /**
      * Review a pending join request (ACCEPTED or REJECTED).
      * Actor must be Circle Owner or hold 'Manage Member Permissions'.
@@ -88,8 +89,14 @@ export declare class InvitationsService {
      */
     reviewJoinRequest(requestId: string, reviewerId: string, dto: ReviewJoinRequestDTO, expectedCircleId?: string): Promise<{
         request: any;
+        membership: null;
+        association: null;
+        capabilities?: undefined;
+    } | {
+        request: any;
         membership: any;
         association: any;
+        capabilities: any;
     }>;
     /**
      * Helper: Assert actor is Circle Owner OR holds 'Manage Member Permissions'.

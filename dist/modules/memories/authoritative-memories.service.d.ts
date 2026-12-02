@@ -4,36 +4,54 @@
  * Authoritative Memories & Activity Subsystem Service.
  * Implements:
  *   - Familiar Memories management (photos, short videos, text memories)
+ *   - Private patient-scoped media linkage & safe orphan cleanup
+ *   - Per-user fresh/unread memory markers
  *   - Observational activity attempts logging (zero dementia clinical progression scoring)
  *   - Gated by canonical delegatable permission 'Manage Patient Memories'
- *   - Connected care audience visibility enforcement
- *
- * Baselines:
- *   - docs/requirements/V1_REQUIREMENT.md
- *   - docs/workflows/09-MEMORIES-AND-ACTIVITIES.md
- *   - docs/architecture/TARGET_ARCHITECTURE.md (§3.7, §4.2, §4.3)
  */
 export interface CreateMemoryDTO {
     title: string;
-    mediaType: 'PHOTO' | 'VIDEO' | 'TEXT';
+    mediaType?: 'PHOTO' | 'VIDEO' | 'TEXT';
+    media_type?: 'PHOTO' | 'VIDEO' | 'TEXT';
     mediaKey?: string | null;
+    media_key?: string | null;
+    mediaAssetId?: string | null;
+    media_asset_id?: string | null;
     caption?: string | null;
     associatedPersonId?: string | null;
+    associated_person_id?: string | null;
 }
 export interface UpdateMemoryDTO {
     title?: string;
     mediaType?: 'PHOTO' | 'VIDEO' | 'TEXT';
+    media_type?: 'PHOTO' | 'VIDEO' | 'TEXT';
     mediaKey?: string | null;
+    media_key?: string | null;
+    mediaAssetId?: string | null;
+    media_asset_id?: string | null;
     caption?: string | null;
     associatedPersonId?: string | null;
+    associated_person_id?: string | null;
 }
+export declare const ALLOWED_ACTIVITY_TYPES: readonly ["PHOTO_MATCH", "MEMORY_MATCH", "WORD_GAME", "PUZZLE", "GENTLE_MOVEMENT", "MUSIC_LISTEN", "QUIET_REFLECTION", "BREATHING_GUIDE"];
+export type CanonicalActivityType = (typeof ALLOWED_ACTIVITY_TYPES)[number];
 export interface RecordActivityAttemptDTO {
-    activityType: 'PHOTO_MATCH' | 'PUZZLE' | 'BREATHING_GUIDE';
+    activityType?: CanonicalActivityType | string;
+    activity_type?: CanonicalActivityType | string;
+    activityId?: string | null;
+    activity_id?: string | null;
+    variant?: string | null;
+    clientSessionId?: string | null;
+    client_session_id?: string | null;
     durationSeconds?: number;
+    duration_seconds?: number;
     completed?: boolean;
     metrics?: Record<string, any>;
 }
 export declare class AuthoritativeMemoriesService {
+    private emitMemoryEvent;
+    private assertAssociatedPersonConnected;
+    private resolveMemoryMediaReference;
     /**
      * 1. createMemory
      * Creates a familiar memory for a patient.
@@ -43,12 +61,12 @@ export declare class AuthoritativeMemoriesService {
     /**
      * 2. getMemories
      * Returns memories for a patient, joined with creator and associated person details.
-     * Paginated with limit and cursor (created_at).
+     * Paginated with limit and lossless cursor (`created_at|id` or ISO timestamp).
      */
     getMemories(patientId: string, limit?: number, cursor?: string, personId?: string): Promise<{
         memories: any[];
         has_more: boolean;
-        next_cursor: any;
+        next_cursor: string | null;
     }>;
     /**
      * 3. getMemoryById
@@ -56,7 +74,8 @@ export declare class AuthoritativeMemoriesService {
     getMemoryById(patientId: string, memoryId: string): Promise<any>;
     /**
      * 4. updateMemory
-     * Updates an existing memory.
+     * Updates an existing memory cleanly, preserving existing media on metadata-only
+     * updates and safely cleaning up replaced media assets if unreferenced.
      */
     updateMemory(patientId: string, memoryId: string, dto: UpdateMemoryDTO): Promise<any>;
     /**
@@ -69,21 +88,24 @@ export declare class AuthoritativeMemoriesService {
         id: string;
         deleted: boolean;
     }>;
-    /**
-     * 6. recordActivityAttempt
-     * Records an observational activity attempt for engagement/familiarity/relaxation.
-     * Strictly NO clinical dementia scoring or diagnostic assessment (TARGET_ARCHITECTURE §3.7).
-     */
+    getUnreadStatus(patientId: string, viewerUserId: string): Promise<{
+        hasUnread: boolean;
+        unreadCount: number;
+        latestMemoryAt: any;
+        lastViewedAt: any;
+    }>;
+    markViewed(patientId: string, viewerUserId: string): Promise<{
+        lastViewedAt: any;
+    }>;
     recordActivityAttempt(patientId: string, dto: RecordActivityAttemptDTO): Promise<any>;
-    /**
-     * 7. getActivityAttempts
-     * Returns observational logs of voluntary activities.
-     * Strictly raw attempts and duration only, zero cognitive assessment scoring.
-     */
+    recordActivityAttemptWithStatus(patientId: string, actorUserId: string, dto: RecordActivityAttemptDTO): Promise<{
+        activity: any;
+        deduplicated: boolean;
+    }>;
     getActivityAttempts(patientId: string, limit?: number, cursor?: string): Promise<{
         activities: any[];
         has_more: boolean;
-        next_cursor: any;
+        next_cursor: string | null;
         clinical_disclaimer: string;
     }>;
 }
