@@ -63,9 +63,15 @@ router.post('/sos/patient/:patientId',
     const lng = sharingEnabled && rawLng != null && Number.isFinite(Number(rawLng)) ? Number(rawLng) : undefined;
 
     const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
-    const alert = await authoritativeSafetyService.triggerSOS(patientId, lat, lng);
+    const { alert, delivery } = await authoritativeSafetyService.triggerSOSWithDelivery(patientId, lat, lng);
 
-    ok(res, { message: 'SOS triggered', alert });
+    ok(res, {
+      message: delivery.emergency_notified
+        ? 'SOS triggered'
+        : 'SOS recorded, but no external Care Circle emergency notification was delivered',
+      alert,
+      delivery,
+    });
   }),
 );
 

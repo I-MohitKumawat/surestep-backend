@@ -448,14 +448,10 @@ export async function upsertPatientProfile(userId: string, data: any) {
   const hasSeverity = isFieldValid(fullProfile.severity_level);
   const hasCareNeeds = isFieldValid(fullProfile.care_needs);
   const hasSafety = isFieldValid(fullProfile.safety_concerns);
-  const hasEmergName = isFieldValid(fullProfile.emergency_contact_name);
-  const hasEmergPhone = isFieldValid(fullProfile.emergency_contact_phone);
-  const hasEmergRel = isFieldValid(fullProfile.emergency_contact_relation);
 
   const isComplete =
     hasName && hasDob && hasGender && hasLang && hasLocation &&
-    hasLiving && hasSeverity && hasCareNeeds && hasSafety &&
-    hasEmergName && hasEmergPhone && hasEmergRel;
+    hasLiving && hasSeverity && hasCareNeeds && hasSafety;
 
   if (isComplete) {
     await pool.query(

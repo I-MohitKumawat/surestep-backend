@@ -106,10 +106,10 @@ router.get('/profile',
 );
 
 const ProfileUpdateSchema = z.object({
-  relation_label:            z.string().max(50).optional(),
-  proximity:                 z.string().max(50).optional(),
-  involvement_interests:     z.array(z.string()).optional(),
-  avatar_url:                z.string().optional(),
+  relation_label:            z.string().max(50).nullable().optional(),
+  proximity:                 z.string().max(50).nullable().optional(),
+  involvement_interests:     z.array(z.string()).nullable().optional(),
+  avatar_url:                z.string().nullable().optional(),
   whatsapp_number:           z.string().max(20).optional().nullable(),
   notify_on_breach:          z.boolean().optional(),
   notify_on_missed_critical: z.boolean().optional(),
@@ -182,6 +182,10 @@ router.patch('/profile',
       }
     }
 
+    if (updates.involvement_interests === null) {
+      updates.involvement_interests = [];
+    }
+
     // Build dynamic SET clause
     const fields = Object.keys(updates).filter((k) => updates[k] !== undefined);
     if (!fields.length) return ok(res, { updated: false, profile: await fetchJoinedFamilyProfile(req.user!.id) });
@@ -193,6 +197,10 @@ router.patch('/profile',
       await pool.query(
         `INSERT INTO family_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO UPDATE SET ${setClauses}, updated_at = NOW() RETURNING *`,
         [req.user!.id, ...values],
+      );
+      await pool.query(
+        `UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1 AND NULLIF(TRIM(name), '') IS NOT NULL`,
+        [req.user!.id],
       );
       await syncFamilyPrefsToNotificationSettings(req.user!.id, updates).catch(() => undefined);
       ok(res, { profile: await fetchJoinedFamilyProfile(req.user!.id) });

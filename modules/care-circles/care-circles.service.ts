@@ -9,6 +9,7 @@
 
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
 import { syncCircleSocketRooms, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 
 export class CareCirclesService {
@@ -495,16 +496,60 @@ export class CareCirclesService {
                 CASE WHEN pp.onboarding_source = 'FAMILY' THEN 'ASSISTED' ELSE 'SELF' END
               ) AS care_mode,
               COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
-              ps.safety_state, ps.last_known_lat, ps.last_known_lng, ps.last_ping_at
+              ps.safety_state, ps.location_state, ps.sos_active,
+              ps.last_known_lat, ps.last_known_lng, ps.last_ping_at,
+              lp.accuracy_m,
+              (
+                SELECT COUNT(*)::int
+                FROM safe_zone_monitors szm
+                JOIN safe_zones sz2 ON sz2.id = szm.safe_zone_id
+                JOIN care_circles c2 ON sz2.circle_id = c2.id
+                WHERE szm.patient_id = u.id
+                  AND sz2.is_active = TRUE
+                  AND c2.terminated_at IS NULL
+              ) AS monitored_zone_count,
+              (
+                SELECT COUNT(*)::int
+                FROM safety_alerts sa
+                WHERE sa.patient_id = u.id AND sa.status <> 'RESOLVED'
+              ) AS open_alerts_count
        FROM patient_circle_associations pca
        JOIN users u ON pca.patient_id = u.id
        LEFT JOIN patient_profiles pp ON pp.user_id = u.id
        LEFT JOIN patient_states ps ON ps.patient_id = u.id
+       LEFT JOIN LATERAL (
+         SELECT accuracy_m FROM location_pings
+         WHERE patient_id = u.id
+         ORDER BY recorded_at DESC LIMIT 1
+       ) lp ON TRUE
        WHERE pca.circle_id = $1
        ORDER BY pca.associated_at ASC`,
       [circleId]
     );
-    return res.rows;
+    return res.rows.map((row: any) => {
+      const sharingEnabled = row.location_sharing_enabled !== false;
+      const derived = deriveSafetyObservation({
+        locationSharingEnabled: sharingEnabled,
+        lastPingAt: row.last_ping_at,
+        accuracyM: row.accuracy_m,
+        monitoredZoneCount: Number(row.monitored_zone_count ?? 0),
+        rawSafetyState: row.safety_state,
+        locationState: row.location_state,
+        sosActive: row.sos_active,
+        openAlertsCount: row.open_alerts_count,
+      });
+      return {
+        ...row,
+        last_known_lat: sharingEnabled ? row.last_known_lat : null,
+        last_known_lng: sharingEnabled ? row.last_known_lng : null,
+        last_ping_at: sharingEnabled ? row.last_ping_at : null,
+        safety_state: derived.safety_state,
+        safety_verified: derived.safety_verified,
+        safety_observation_status: derived.safety_observation_status,
+        location_freshness: derived.location_freshness,
+        location_access_allowed: sharingEnabled,
+      };
+    });
   }
 
   /**

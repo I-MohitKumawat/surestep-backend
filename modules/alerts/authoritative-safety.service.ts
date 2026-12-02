@@ -18,6 +18,8 @@
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { User } from '../../shared/types';
+import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
+import { computeLocationFreshness } from '../../shared/utils/locationFreshness';
 
 function isValidCoordinatePair(lat: unknown, lng: unknown): boolean {
   const latNum = lat != null ? Number(lat) : NaN;
@@ -134,7 +136,7 @@ export class AuthoritativeSafetyService {
   /**
    * 1. Trigger SOS Alert (Patient-initiated)
    */
-  async triggerSOS(patientId: string, lat?: number | null, lng?: number | null) {
+  async triggerSOSWithDelivery(patientId: string, lat?: number | null, lng?: number | null) {
     // 1. Resolve patient's active Care Circle
     const circleRes = await pool.query(
       `SELECT pca.circle_id
@@ -181,8 +183,7 @@ export class AuthoritativeSafetyService {
     const patientRoomAlert = sanitizeAlertRow(alert, Boolean(sharingEnabled && storedLat !== null));
     const circleRoomAlert = sanitizeAlertRow(alert, false);
 
-    // Reflect the SOS in the patient's derived state so every client sees
-    // a consistent safety state without polling the alert table directly.
+    // Reflect the SOS incident in the patient's derived state.
     await pool.query(
       `INSERT INTO patient_states (patient_id, sos_active, safety_state, computed_at)
        VALUES ($1, TRUE, 'CRITICAL', NOW())
@@ -193,12 +194,14 @@ export class AuthoritativeSafetyService {
       [patientId],
     );
 
-    // Push notification to authorized Care Circle recipients (best effort).
+    // Push notification to authorized external Care Circle recipients (best effort).
+    let externalRecipientCount = 0;
+    let notificationsSent = 0;
     try {
       const patientRow = await pool.query('SELECT name FROM users WHERE id = $1', [patientId]);
       const patientName = patientRow.rows[0]?.name ?? 'Your patient';
       const { sendToCareCircle } = await import('../notifications/fcm.service');
-      await sendToCareCircle(
+      const dispatch = await sendToCareCircle(
         patientId,
         {
           title: '🆘 SOS — Immediate Response Required',
@@ -207,6 +210,8 @@ export class AuthoritativeSafetyService {
         },
         'SOS_TRIGGERED',
       );
+      externalRecipientCount = dispatch.recipientCount;
+      notificationsSent = dispatch.notificationsCreated;
     } catch (err) {
       console.warn('[AuthoritativeSafetyService] SOS push failed:', err);
     }
@@ -237,7 +242,20 @@ export class AuthoritativeSafetyService {
       io.to(`circle:${circleId}`).emit('alert:new', { alert: circleRoomAlert });
     } catch (_) {}
 
-    return patientRoomAlert;
+    return {
+      alert: patientRoomAlert,
+      delivery: {
+        circle_id: circleId,
+        external_recipient_count: externalRecipientCount,
+        notifications_sent: notificationsSent,
+        emergency_notified: notificationsSent > 0,
+      },
+    };
+  }
+
+  async triggerSOS(patientId: string, lat?: number | null, lng?: number | null) {
+    const res = await this.triggerSOSWithDelivery(patientId, lat, lng);
+    return res.alert;
   }
 
   /**
@@ -468,25 +486,143 @@ export class AuthoritativeSafetyService {
 
       await client.query('COMMIT');
 
-      // If no other open alerts remain, clear the derived SOS state.
+      // Recompute incident vs current location/safety observation state after resolution.
+      // INVARIANT: Resolving the last open incident closes the incident, NOT
+      // automatic confirmation that the patient is SAFE.
       let remainingOpenAlerts = 0;
+      let remainingOpenSos = 0;
+      let remainingOpenBreach = 0;
+      let derivedState: ReturnType<typeof deriveSafetyObservation> | null = null;
       try {
         const openRes = await pool.query(
-          `SELECT COUNT(*)::int AS count FROM safety_alerts
+          `SELECT
+             COUNT(*)::int AS total_open,
+             COUNT(*) FILTER (WHERE alert_type = 'SOS_MANUAL')::int AS sos_open,
+             COUNT(*) FILTER (WHERE alert_type = 'ZONE_BREACH')::int AS breach_open
+           FROM safety_alerts
            WHERE patient_id = $1 AND status <> 'RESOLVED'`,
           [alert.patient_id],
         );
-        remainingOpenAlerts = openRes.rows[0]?.count ?? 0;
-        if (remainingOpenAlerts === 0) {
-          await pool.query(
-            `UPDATE patient_states
-             SET safety_state = 'SAFE', sos_active = FALSE, computed_at = NOW()
-             WHERE patient_id = $1`,
+        remainingOpenAlerts = openRes.rows[0]?.total_open ?? 0;
+        remainingOpenSos = openRes.rows[0]?.sos_open ?? 0;
+        remainingOpenBreach = openRes.rows[0]?.breach_open ?? 0;
+
+        const [sharingEnabled, stateRowRes, pingRes, zoneCountRes] = await Promise.all([
+          this.getPatientSharingEnabled(alert.patient_id),
+          pool.query('SELECT * FROM patient_states WHERE patient_id = $1 LIMIT 1', [alert.patient_id]),
+          pool.query(
+            `SELECT lat, lng, accuracy_m, recorded_at
+             FROM location_pings
+             WHERE patient_id = $1
+             ORDER BY recorded_at DESC
+             LIMIT 1`,
             [alert.patient_id],
+          ),
+          pool.query(
+            `SELECT COUNT(*)::int AS count
+             FROM safe_zone_monitors szm
+             JOIN safe_zones sz ON sz.id = szm.safe_zone_id
+             JOIN care_circles c ON sz.circle_id = c.id
+             WHERE szm.patient_id = $1
+               AND sz.is_active = TRUE
+               AND c.terminated_at IS NULL`,
+            [alert.patient_id],
+          ),
+        ]);
+
+        const prevState = stateRowRes.rows[0] ?? null;
+        const latestPing = pingRes.rows[0] ?? null;
+        const effectiveLat = latestPing?.lat ?? prevState?.last_known_lat ?? null;
+        const effectiveLng = latestPing?.lng ?? prevState?.last_known_lng ?? null;
+        const effectivePingAt = latestPing?.recorded_at ?? prevState?.last_ping_at ?? null;
+        const effectiveAccuracy = latestPing?.accuracy_m ?? null;
+        const monitoredZoneCount = zoneCountRes.rows[0]?.count ?? 0;
+
+        const freshness = computeLocationFreshness(effectivePingAt, effectiveAccuracy);
+        let geofenceEval: {
+          state: string;
+          confirmedInside: boolean;
+          boundaryUncertain: boolean;
+          monitoredZoneCount: number;
+          activeZone?: any;
+        } | null = null;
+
+        if (
+          sharingEnabled &&
+          freshness.freshness_tier === 'CURRENT' &&
+          !freshness.is_low_confidence &&
+          effectiveLat != null &&
+          effectiveLng != null &&
+          monitoredZoneCount > 0
+        ) {
+          const { evaluateGeofence } = await import('../location/location.service');
+          geofenceEval = await evaluateGeofence(
+            alert.patient_id,
+            Number(effectiveLat),
+            Number(effectiveLng),
+            effectiveAccuracy,
           );
         }
+
+        const effectiveRawSafety =
+          remainingOpenSos > 0
+            ? 'CRITICAL'
+            : geofenceEval
+              ? geofenceEval.state
+              : remainingOpenBreach > 0
+                ? 'BREACH'
+                : prevState?.safety_state === 'CRITICAL'
+                  ? null
+                  : (prevState?.safety_state ?? null);
+
+        derivedState = deriveSafetyObservation({
+          locationSharingEnabled: sharingEnabled,
+          lastPingAt: effectivePingAt,
+          accuracyM: effectiveAccuracy,
+          monitoredZoneCount,
+          rawSafetyState: effectiveRawSafety,
+          locationState:
+            !sharingEnabled || freshness.freshness_tier === 'UNAVAILABLE'
+              ? 'NO_SIGNAL'
+              : (prevState?.location_state ?? null),
+          sosActive: remainingOpenSos > 0,
+          openAlertsCount: remainingOpenAlerts,
+          confirmedInside: geofenceEval?.confirmedInside,
+          boundaryUncertain: geofenceEval?.boundaryUncertain,
+          geofenceState: geofenceEval?.state ?? null,
+        });
+
+        const dbSafetyState =
+          remainingOpenSos > 0
+            ? 'CRITICAL'
+            : derivedState.safety_state === 'BREACH' || remainingOpenBreach > 0
+              ? 'BREACH'
+              : derivedState.safety_state === 'APPROACHING'
+                ? 'APPROACHING'
+                : 'SAFE';
+        const dbLocationState =
+          !sharingEnabled || derivedState.freshness_tier === 'UNAVAILABLE'
+            ? 'NO_SIGNAL'
+            : derivedState.safety_verified
+              ? (prevState?.location_state === 'MOVING' ? 'MOVING' : 'STATIONARY_KNOWN')
+              : 'STATIONARY_UNKNOWN';
+        const dbZoneId =
+          derivedState.safety_verified && geofenceEval?.activeZone?.id
+            ? geofenceEval.activeZone.id
+            : null;
+
+        await pool.query(
+          `UPDATE patient_states
+           SET sos_active = $2,
+               safety_state = $3,
+               location_state = $4,
+               last_known_zone_id = $5,
+               computed_at = NOW()
+           WHERE patient_id = $1`,
+          [alert.patient_id, remainingOpenSos > 0, dbSafetyState, dbLocationState, dbZoneId],
+        );
       } catch (err) {
-        console.warn('[AuthoritativeSafetyService] state reset after resolution failed:', err);
+        console.warn('[AuthoritativeSafetyService] state recomputation after resolution failed:', err);
       }
 
       // Notify the Care Circle that the incident was resolved.
@@ -507,24 +643,31 @@ export class AuthoritativeSafetyService {
         console.warn('[AuthoritativeSafetyService] resolution push failed:', err);
       }
 
-      // Socket broadcast
+      // Socket broadcast (distinguish incident status from current safety observation)
       try {
         const { io } = await import('../../server');
         io.to(`patient:${alert.patient_id}`).emit('alert:resolved', {
           alertId,
           resolvedBy: resolverUser.id,
           resolvedAt: updateRes.rows[0].resolved_at,
+          remainingOpenAlerts,
         });
         io.to(`circle:${alert.circle_id}`).emit('alert:resolved', {
           alertId,
           resolvedBy: resolverUser.id,
           resolvedAt: updateRes.rows[0].resolved_at,
+          remainingOpenAlerts,
         });
-        if (remainingOpenAlerts === 0) {
+        if (derivedState) {
           io.to(`patient:${alert.patient_id}`).emit('state:change', {
             patient_id: alert.patient_id,
-            safety_state: 'SAFE',
-            sos_active: false,
+            safety_state: derivedState.safety_state,
+            safety_verified: derivedState.safety_verified,
+            safety_observation_status: derivedState.safety_observation_status,
+            incident_status: derivedState.incident_status,
+            open_incidents_count: derivedState.open_incidents_count,
+            location_freshness: derivedState.location_freshness,
+            sos_active: remainingOpenSos > 0,
             computed_at: new Date().toISOString(),
           });
         }
@@ -539,6 +682,7 @@ export class AuthoritativeSafetyService {
       return {
         alert: sanitizeAlertRow(updateRes.rows[0], locAllowed),
         response: respRes.rows[0],
+        patient_safety_observation: derivedState,
       };
     } catch (err) {
       await client.query('ROLLBACK');

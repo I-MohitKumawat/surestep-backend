@@ -3,7 +3,10 @@ import { ok } from '../../shared/utils/response';
 import * as svc from './awareness.service';
 
 export async function getPatientState(req: Request, res: Response) {
-  const state = await svc.getPatientState(req.params.patientId);
+  const state = await svc.getPatientState(req.params.patientId, {
+    id: req.user!.id,
+    role: req.user!.role,
+  });
   ok(res, { state });
 }
 

@@ -10,6 +10,7 @@
 import pool from '../../db/config';
 import * as discoveryService from '../discovery/discovery.service';
 import { computeLocationFreshness } from '../../shared/utils/locationFreshness';
+import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
 
 /**
  * Patients actively assigned to the authenticated Professional Caregiver.
@@ -21,6 +22,7 @@ export async function getMyPatients(caregiverId: string) {
             cr.start_date as confirmed_at, cr.status as relationship_status,
             ps.location_state, ps.safety_state, ps.routine_state, ps.engagement_state,
             ps.last_ping_at, ps.sos_active, ps.computed_at,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
             sz.name AS current_zone_name,
             COALESCE(ps.battery_pct, lp.battery_pct) AS battery_pct,
             ps.network_status,
@@ -33,11 +35,17 @@ export async function getMyPatients(caregiverId: string) {
               WHERE szm.patient_id = pa.patient_id
                 AND sz2.is_active = TRUE
                 AND c2.terminated_at IS NULL
-            ) AS monitored_zone_count
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts sa
+              WHERE sa.patient_id = pa.patient_id AND sa.status <> 'RESOLVED'
+            ) AS open_alerts_count
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles c ON cr.circle_id = c.id
      JOIN users u ON u.id = pa.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = pa.patient_id
      LEFT JOIN patient_states ps ON ps.patient_id = pa.patient_id
      LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
      LEFT JOIN LATERAL (
@@ -56,22 +64,40 @@ export async function getMyPatients(caregiverId: string) {
     [caregiverId],
   );
   return result.rows.map((row: any) => {
-    const effectivePingAt = row.last_ping_at ?? row.latest_ping_at ?? null;
+    const sharingEnabled = row.location_sharing_enabled !== false;
+    const effectivePingAt = sharingEnabled ? (row.last_ping_at ?? row.latest_ping_at ?? null) : null;
     const freshness = computeLocationFreshness(effectivePingAt, row.accuracy_m);
     const monitoredZoneCount = Number(row.monitored_zone_count ?? 0);
-    const hasActiveSafeZone = monitoredZoneCount > 0;
-    const zoneName = hasActiveSafeZone ? (row.current_zone_name ?? null) : null;
+    const derived = deriveSafetyObservation({
+      locationSharingEnabled: sharingEnabled,
+      lastPingAt: effectivePingAt,
+      accuracyM: row.accuracy_m,
+      monitoredZoneCount,
+      rawSafetyState: row.safety_state,
+      locationState: row.location_state,
+      sosActive: row.sos_active,
+      openAlertsCount: row.open_alerts_count,
+    });
+    const zoneName =
+      sharingEnabled && derived.has_active_safe_zone ? (row.current_zone_name ?? null) : null;
 
     return {
       ...row,
+      safety_state: derived.safety_state,
+      safety_verified: derived.safety_verified,
+      safety_observation_status: derived.safety_observation_status,
+      incident_status: derived.incident_status,
+      open_incidents_count: derived.open_incidents_count,
+      location_sharing_enabled: sharingEnabled,
+      location_access_allowed: derived.location_access_allowed,
       last_ping_at: effectivePingAt,
-      location_freshness: freshness.freshness_tier,
+      location_freshness: derived.location_freshness,
       is_low_confidence: freshness.is_low_confidence,
       location_age_minutes: freshness.age_minutes,
       monitored_zone_count: monitoredZoneCount,
-      has_active_safe_zone: hasActiveSafeZone,
+      has_active_safe_zone: derived.has_active_safe_zone,
       last_known_zone_name: zoneName,
-      current_zone_name: freshness.freshness_tier === 'CURRENT' ? zoneName : null,
+      current_zone_name: derived.freshness_tier === 'CURRENT' && !freshness.is_low_confidence ? zoneName : null,
     };
   });
 }

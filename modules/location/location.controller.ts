@@ -17,6 +17,8 @@ const PingSchema = z.object({
   battery_pct: z.number().int().min(0).max(100).optional(),
   network_status: z.string().optional(),
   recorded_at: z.string().datetime(),
+  consent_granted: z.boolean().optional(),
+  location_sharing_consent: z.boolean().optional(),
 });
 
 const ObservationSchema = z.object({
@@ -124,7 +126,18 @@ export async function ping(req: Request, res: Response) {
 
     created(res, { ping });
   } else {
-    // Caregiver or Family
+    // Caregiver or Family location sharing requires explicit per-session/per-payload consent
+    const explicitConsent =
+      data.consent_granted === true || data.location_sharing_consent === true;
+    if (!explicitConsent) {
+      ok(res, {
+        skipped: true,
+        sharing_enabled: false,
+        reason: 'EXPLICIT_CONSENT_REQUIRED',
+      });
+      return;
+    }
+
     await svc.upsertUserLocation(req.user!.id, data);
 
     // Resolve canonically associated patients for broadcasting
@@ -227,8 +240,21 @@ export async function batchSync(req: Request, res: Response) {
 
     created(res, { synced: saved.length });
   } else {
-    // Caregiver or Family batch sync
-    const sorted = [...pings].sort(
+    // Caregiver or Family batch sync — only persist explicitly consented pings
+    const consentedPings = pings.filter(
+      (p) => p.consent_granted === true || p.location_sharing_consent === true,
+    );
+    if (consentedPings.length === 0) {
+      ok(res, {
+        synced: 0,
+        skipped: true,
+        sharing_enabled: false,
+        reason: 'EXPLICIT_CONSENT_REQUIRED',
+      });
+      return;
+    }
+
+    const sorted = [...consentedPings].sort(
       (a, b) => new Date(a.recorded_at).getTime() - new Date(b.recorded_at).getTime(),
     );
     for (const p of sorted) {
@@ -293,12 +319,13 @@ export async function batchSync(req: Request, res: Response) {
 }
 
 export async function getCurrentLocation(req: Request, res: Response) {
+  const isPatientSelf = req.user!.id === req.params.patientId;
   const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
-  if (!sharingEnabled && req.user!.id !== req.params.patientId) {
+  if (!sharingEnabled && !isPatientSelf) {
     ok(res, { location: null, sharing_enabled: false });
     return;
   }
-  const location = await svc.getCurrentLocation(req.params.patientId);
+  const location = await svc.getCurrentLocation(req.params.patientId, isPatientSelf);
   ok(res, { location, sharing_enabled: sharingEnabled });
 }
 
