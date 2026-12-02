@@ -9,13 +9,16 @@ const express_1 = require("express");
 const authenticate_1 = require("../../shared/middleware/authenticate");
 const careCircleGuards_1 = require("../../shared/middleware/careCircleGuards");
 const care_circles_controller_1 = require("./care-circles.controller");
+const AppError_1 = require("../../shared/errors/AppError");
 const router = (0, express_1.Router)();
 // ─── 1. Circle Lifecycle ──────────────────────────────────────────────────────
 router.post('/', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.createCircle);
+router.get('/', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.getMyCircle);
 router.get('/my', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.getMyCircle);
 // ─── 2. Invitations Lookups & Submissions (before :circleId parameterized routes) ──
 router.get('/invitations/:code', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.getInvitation);
 router.post('/invitations/:code/join', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.submitJoinRequest);
+router.post('/invitations/redeem', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.redeemInvitation);
 // ─── 3. Specific Circle Operations ────────────────────────────────────────────
 router.get('/:circleId', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleMembership)('circleId'), care_circles_controller_1.careCirclesController.getCircle);
 router.patch('/:circleId', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleOwner)('circleId'), care_circles_controller_1.careCirclesController.updateCircleName);
@@ -28,11 +31,16 @@ router.delete('/:circleId/members/:memberId', authenticate_1.authenticate, (0, c
 router.get('/:circleId/patients', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleMembership)('circleId'), care_circles_controller_1.careCirclesController.getPatients);
 // ─── 5. Circle Invitations & Join Requests Management ─────────────────────────
 router.post('/:circleId/invitations', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.createInvitation);
+router.get('/:circleId/invitations', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.getActiveInvitation);
+router.post('/:circleId/invitations/revoke', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.revokeActiveInvitation);
 router.get('/:circleId/join-requests', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.listJoinRequests);
 router.post('/:circleId/join-requests/:requestId/review', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.reviewJoinRequest);
 // ─── 6. Canonical Delegated Permissions ───────────────────────────────────────
 router.post('/:circleId/members/:memberId/permissions', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.grantPermission);
+router.put('/:circleId/members/:memberId/permissions', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.setMemberPermissions);
+router.patch('/:circleId/members/:memberId/permissions', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.setMemberPermissions);
 router.delete('/:circleId/members/:memberId/permissions/:permissionName', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.revokePermission);
+router.delete('/:circleId/members/:memberId/permissions', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Member Permissions', 'circleId'), care_circles_controller_1.careCirclesController.revokePermission);
 // ─── 7. Caregiver Contractual Relationships ───────────────────────────────────
 router.get('/:circleId/caregivers', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleMembership)('circleId'), care_circles_controller_1.careCirclesController.listCaregivers);
 router.post('/:circleId/caregivers', authenticate_1.authenticate, (0, careCircleGuards_1.requireCirclePermission)('Manage Caregiver Relationships', 'circleId'), care_circles_controller_1.careCirclesController.establishCaregiverRelationship);
@@ -52,7 +60,12 @@ router.post('/:circleId/safe-zones/:zoneId/patients/:patientId', authenticate_1.
 router.delete('/:circleId/safe-zones/:zoneId/patients/:patientId', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleOwner)('circleId'), care_circles_controller_1.careCirclesController.detachPatientFromSafeZone);
 // ─── 10. Safety Alerts (Decoupled Responder & Owner-Only Resolution) ──────────
 router.get('/:circleId/alerts', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleMembership)('circleId'), care_circles_controller_1.careCirclesController.listAlerts);
-router.post('/:circleId/alerts/:alertId/respond', authenticate_1.authenticate, care_circles_controller_1.careCirclesController.respondToAlert);
-router.post('/:circleId/alerts/:alertId/resolve', authenticate_1.authenticate, (0, careCircleGuards_1.requireCircleOwner)('circleId'), care_circles_controller_1.careCirclesController.resolveAlert);
+// Alert actions are top-level resources: POST /alerts/:alertId/respond and
+// POST /alerts/:alertId/resolve. Circle-scoped action aliases are retired.
+const deprecatedCircleAlertAction = (_req, _res, next) => {
+    next(new AppError_1.AppError('ENDPOINT_DEPRECATED', 'Circle-scoped alert actions are retired. Use POST /api/v1/alerts/:alertId/respond or POST /api/v1/alerts/:alertId/resolve.', 410));
+};
+router.all('/:circleId/alerts/:alertId/respond', deprecatedCircleAlertAction);
+router.all('/:circleId/alerts/:alertId/resolve', deprecatedCircleAlertAction);
 exports.default = router;
 //# sourceMappingURL=care-circles.router.js.map

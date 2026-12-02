@@ -13,7 +13,10 @@ export const CANONICAL_PERMISSIONS = [
   'Manage Caregiver Relationships',
   'Search/Request Caregivers',
   'Manage Patient Memories',
+  'Manage Routines',
 ] as const;
+
+export const MANAGE_ROUTINES_PERMISSION = 'Manage Routines' as const;
 
 export type CanonicalPermissionName = typeof CANONICAL_PERMISSIONS[number];
 
@@ -34,12 +37,25 @@ export interface CreateCareCircleDTO {
   name: string;
 }
 
+export interface SubmitJoinCapabilitiesDTO {
+  manageOwnRoutines?: boolean;
+  findCaregivers?: boolean;
+  can_manage_own_routines?: boolean;
+  can_find_caregivers?: boolean;
+}
+
 export interface ReviewJoinRequestDTO {
   decision: 'ACCEPTED' | 'REJECTED';
 }
 
 export interface GrantPermissionDTO {
   permissionName: CanonicalPermissionName;
+  patientId?: string | null;
+}
+
+export interface SetMemberPermissionsDTO {
+  permissions: CanonicalPermissionName[];
+  routinePatientIds?: string[] | null;
 }
 
 export interface EstablishCaregiverRelationshipDTO {

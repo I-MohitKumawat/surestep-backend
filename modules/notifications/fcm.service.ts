@@ -40,11 +40,34 @@ async function getDeviceTokens(userId: string): Promise<string[]> {
 
 // ─── Core send function ───────────────────────────────────────────────────────
 
+const SENSITIVE_PUSH_KEYS = new Set([
+  'lat',
+  'lng',
+  'latitude',
+  'longitude',
+  'trigger_lat',
+  'trigger_lng',
+  'last_known_lat',
+  'last_known_lng',
+  'coords',
+]);
+
+function sanitizePushData(data?: Record<string, string>): Record<string, string> | undefined {
+  if (!data) return undefined;
+  const clean: Record<string, string> = {};
+  for (const [key, val] of Object.entries(data)) {
+    if (SENSITIVE_PUSH_KEYS.has(key.toLowerCase())) continue;
+    clean[key] = val;
+  }
+  return clean;
+}
+
 /**
  * Send a push notification to a single user (all their registered devices).
  * Silently ignores invalid / unregistered tokens.
  */
 export async function sendToUser(userId: string, payload: FcmPayload): Promise<void> {
+  const safeData = sanitizePushData(payload.data);
   const tokens = await getDeviceTokens(userId);
   if (!tokens.length) return;
 
@@ -53,15 +76,15 @@ export async function sendToUser(userId: string, payload: FcmPayload): Promise<v
 
   // 1. Deliver to Expo devices via Expo Push Service
   if (expoTokens.length > 0) {
-    const isCritical = payload.data?.priority === 'HIGH' || payload.data?.notification_type === 'SOS';
+    const isCritical = safeData?.priority === 'HIGH' || safeData?.notification_type === 'SOS';
     const expoMessages: ExpoPushMessage[] = expoTokens.map((to) => ({
       to,
       title: payload.title,
       body: payload.body,
-      data: payload.data,
+      data: safeData,
       sound: 'default',
       priority: isCritical ? 'high' : 'normal',
-      channelId: isCritical ? 'alarms' : 'default',
+      channelId: isCritical ? 'alerts' : 'default',
     }));
     await sendExpoPushNotifications(expoMessages);
   }
@@ -77,7 +100,7 @@ export async function sendToUser(userId: string, payload: FcmPayload): Promise<v
         body:  payload.body,
       },
       data: {
-        ...payload.data,
+        ...safeData,
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
       },
       android: {
@@ -142,82 +165,111 @@ export type CareCircleEventType =
   | 'BATTERY_CRITICAL'
   | 'GENERAL';
 
+export interface CareCircleDispatchResult {
+  recipientCount: number;
+  notificationsCreated: number;
+}
+
 export async function sendToCareCircle(
   patientId: string,
   payload: FcmPayload,
   eventType: CareCircleEventType = 'GENERAL',
-): Promise<void> {
+): Promise<CareCircleDispatchResult> {
   // Fetch Care Circle Owner, active members, and assigned caregivers with notification preferences
+  // Never include the patient themselves as an external Care Circle emergency recipient.
   const result = await pool.query(
     `SELECT c.owner_id as related_user_id, 'OWNER' as role_in_circle,
-            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos
+            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos,
+            ns.critical_alert_pref
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
      LEFT JOIN family_profiles fp ON fp.user_id = c.owner_id
-     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+     LEFT JOIN notification_settings ns ON ns.user_id = c.owner_id
+     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND c.owner_id <> $1
      UNION
      SELECT ccm.user_id as related_user_id, ccm.role_in_circle,
-            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos
+            fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos,
+            ns.critical_alert_pref
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
      JOIN care_circle_members ccm ON ccm.circle_id = c.id
      LEFT JOIN family_profiles fp ON fp.user_id = ccm.user_id
-     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+     LEFT JOIN notification_settings ns ON ns.user_id = ccm.user_id
+     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND ccm.user_id <> $1
      UNION
      SELECT cr.caregiver_id as related_user_id, 'CAREGIVER' as role_in_circle,
-            TRUE as notify_on_breach, TRUE as notify_on_missed_critical, TRUE as notify_on_sos
+            TRUE as notify_on_breach, TRUE as notify_on_missed_critical, TRUE as notify_on_sos,
+            'ALL' as critical_alert_pref
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles c ON cr.circle_id = c.id
-     WHERE pa.patient_id = $1 AND pa.is_active = TRUE AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD') AND c.terminated_at IS NULL`,
+     WHERE pa.patient_id = $1 AND pa.is_active = TRUE AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD') AND c.terminated_at IS NULL AND cr.caregiver_id <> $1`,
     [patientId],
   );
 
-  if (!result.rows.length) return;
+  if (!result.rows.length) return { recipientCount: 0, notificationsCreated: 0 };
 
-  const recipients: string[] = [];
+  const recipientsSet = new Set<string>();
 
   for (const row of result.rows) {
     const role = row.role_in_circle as string;
 
     if (role === 'CAREGIVER') {
-      recipients.push(row.related_user_id);
+      recipientsSet.add(row.related_user_id);
       continue;
     }
 
+    const critPref = row.critical_alert_pref as string | undefined;
+    const allowSos = critPref ? critPref !== 'NONE' : row.notify_on_sos !== false;
+    const allowBreach = critPref ? critPref === 'ALL' : row.notify_on_breach !== false;
+
     switch (eventType) {
       case 'SOS_TRIGGERED':
-        if (row.notify_on_sos !== false) recipients.push(row.related_user_id);
+        if (allowSos) recipientsSet.add(row.related_user_id);
         break;
       case 'ZONE_EXIT':
       case 'APPROACHING_BOUNDARY':
-        if (row.notify_on_breach !== false) recipients.push(row.related_user_id);
+        if (allowBreach) recipientsSet.add(row.related_user_id);
         break;
       case 'TASK_MISSED_CRITICAL':
-        if (row.notify_on_missed_critical !== false) recipients.push(row.related_user_id);
+        if (row.notify_on_missed_critical !== false) recipientsSet.add(row.related_user_id);
         break;
       case 'NO_SIGNAL':
       case 'BATTERY_CRITICAL':
       case 'GENERAL':
       default:
-        recipients.push(row.related_user_id);
+        recipientsSet.add(row.related_user_id);
         break;
     }
   }
 
-  if (!recipients.length) return;
+  const recipients = Array.from(recipientsSet);
+  if (!recipients.length) return { recipientCount: 0, notificationsCreated: 0 };
 
   const { createInAppNotification } = await import('./notification.service');
-  await Promise.allSettled(
+  const data = payload.data || {};
+  const notificationType = eventType === 'SOS_TRIGGERED'
+    ? 'SOS'
+    : eventType === 'ZONE_EXIT'
+      ? 'ZONE_BREACH'
+      : eventType;
+  const priority = eventType === 'SOS_TRIGGERED' || eventType === 'ZONE_EXIT' ? 'HIGH' : 'MEDIUM';
+  const settled = await Promise.allSettled(
     recipients.map((userId) =>
       createInAppNotification({
         userId,
+        patientId,
+        alertId: data.alertId || undefined,
+        notificationType,
+        priority,
         title: payload.title,
         body: payload.body,
-        payload: payload.data || {},
+        payload: data,
       })
     )
   );
+  const notificationsCreated = settled.filter((r) => r.status === 'fulfilled').length;
+  return { recipientCount: recipients.length, notificationsCreated };
 }
 
 /**
@@ -228,7 +280,7 @@ export async function sendToPatientCaregivers(
   patientId: string,
   payload: FcmPayload,
 ): Promise<void> {
-  return sendToCareCircle(patientId, payload, 'GENERAL');
+  await sendToCareCircle(patientId, payload, 'GENERAL');
 }
 
 
@@ -239,7 +291,7 @@ export async function sendToPatientCaregivers(
 export async function sendSilentLocationRequest(patientId: string): Promise<void> {
   const tokens = await getDeviceTokens(patientId);
   if (!tokens.length) {
-    console.log(`[FCM] No registered device tokens for patient: ${patientId}`);
+    console.log('[FCM] No registered device tokens for silent location request');
     return;
   }
 

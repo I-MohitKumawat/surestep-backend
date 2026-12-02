@@ -15,6 +15,9 @@ exports.changePhoneNumber = changePhoneNumber;
 const config_1 = __importDefault(require("../../db/config"));
 const firebase_1 = require("../../config/firebase");
 const AppError_1 = require("../../shared/errors/AppError");
+const languages_1 = require("../../shared/constants/languages");
+const devAuth_1 = require("../../shared/utils/devAuth");
+const socketRooms_1 = require("../../shared/realtime/socketRooms");
 // ─── Users ───────────────────────────────────────────────────────────────────
 async function getMe(userId) {
     const result = await config_1.default.query('SELECT * FROM users WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL', [userId]);
@@ -109,7 +112,10 @@ async function getMe(userId) {
         activeRole = user.role;
     }
     return {
-        user,
+        user: {
+            ...user,
+            preferred_language: (0, languages_1.resolvePreferredLanguage)(user.preferred_language),
+        },
         activeRole,
         careContext: {
             relationships,
@@ -155,7 +161,11 @@ async function updateMe(userId, data) {
     fields.push(`updated_at = NOW()`);
     values.push(userId);
     const result = await config_1.default.query(`UPDATE users SET ${fields.join(', ')} WHERE id = $${i} RETURNING *`, values);
-    return result.rows[0];
+    const updatedUser = result.rows[0];
+    return {
+        ...updatedUser,
+        preferred_language: (0, languages_1.resolvePreferredLanguage)(updatedUser.preferred_language),
+    };
 }
 // ─── Patient Profile ─────────────────────────────────────────────────────────
 async function upsertPatientProfile(userId, data) {
@@ -204,6 +214,16 @@ async function upsertPatientProfile(userId, data) {
     const commPrefs = data.communication_preferences !== undefined ? data.communication_preferences : (existing?.communication_preferences ?? []);
     const otherConds = data.other_conditions !== undefined ? data.other_conditions : (existing?.other_conditions ?? []);
     const onboardingSource = data.onboarding_source !== undefined ? data.onboarding_source : (existing?.onboarding_source ?? 'SELF');
+    const existingTakesMedication = existing?.takes_medication !== undefined ? existing.takes_medication : null;
+    const takesMedication = data.takes_medication !== undefined ? data.takes_medication : existingTakesMedication;
+    if (takesMedication === false &&
+        data.medications !== undefined &&
+        Array.isArray(data.medications) &&
+        data.medications.length > 0) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'medications must be empty when takes_medication is false', 422);
+    }
+    // Distinguish omitted `medications` (preserves existing records/schedules)
+    // from an intentionally submitted `[]` or non-empty medication array.
     const medications = data.medications !== undefined
         ? JSON.stringify(data.medications)
         : (existing?.medications ? (typeof existing.medications === 'string' ? existing.medications : JSON.stringify(existing.medications)) : '[]');
@@ -230,6 +250,7 @@ async function upsertPatientProfile(userId, data) {
        communication_preferences,
        other_conditions,
        onboarding_source,
+       takes_medication,
        medications,
        known_triggers,
        comfort_items,
@@ -238,7 +259,7 @@ async function upsertPatientProfile(userId, data) {
        nimhans_patient_id
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
      )
      ON CONFLICT (user_id) DO UPDATE SET
        emergency_contact_name     = EXCLUDED.emergency_contact_name,
@@ -255,6 +276,7 @@ async function upsertPatientProfile(userId, data) {
        communication_preferences  = EXCLUDED.communication_preferences,
        other_conditions           = EXCLUDED.other_conditions,
        onboarding_source          = EXCLUDED.onboarding_source,
+       takes_medication           = EXCLUDED.takes_medication,
        medications                = EXCLUDED.medications,
        known_triggers             = EXCLUDED.known_triggers,
        comfort_items              = EXCLUDED.comfort_items,
@@ -278,6 +300,7 @@ async function upsertPatientProfile(userId, data) {
         commPrefs,
         otherConds,
         onboardingSource,
+        takesMedication,
         medications,
         knownTriggers,
         comfortItems,
@@ -320,7 +343,7 @@ async function upsertPatientProfile(userId, data) {
     };
 }
 async function getPatientProfile(patientId) {
-    const result = await config_1.default.query(`SELECT pp.*, u.name, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.gender
+    const result = await config_1.default.query(`SELECT pp.*, u.name, u.phone, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.gender
      FROM users u
      LEFT JOIN patient_profiles pp ON pp.user_id = u.id
      WHERE u.id = $1`, [patientId]);
@@ -330,9 +353,10 @@ async function getPatientProfile(patientId) {
     return {
         user_id: patientId,
         name: row.name || '',
+        phone: row.phone || null,
         photo_url: row.photo_url || null,
         city: row.city || '',
-        preferred_language: row.preferred_language || 'English',
+        preferred_language: (0, languages_1.resolvePreferredLanguage)(row.preferred_language),
         date_of_birth: row.date_of_birth ? String(row.date_of_birth).split('T')[0] : null,
         gender: row.gender || '',
         emergency_contact_name: row.emergency_contact_name || '',
@@ -347,6 +371,7 @@ async function getPatientProfile(patientId) {
         communication_preferences: row.communication_preferences || [],
         other_conditions: row.other_conditions || [],
         onboarding_source: row.onboarding_source || 'SELF',
+        takes_medication: row.takes_medication ?? null,
         medications: typeof row.medications === 'string' ? JSON.parse(row.medications) : (row.medications || []),
         known_triggers: row.known_triggers || [],
         comfort_items: row.comfort_items || [],
@@ -358,6 +383,10 @@ async function getPatientProfile(patientId) {
 }
 // ─── Caregiver Profile ───────────────────────────────────────────────────────
 async function upsertCaregiverProfile(userId, data) {
+    const requestedDiscoverable = data.is_discoverable ?? data.isDiscoverable;
+    const normalizedDiscoverable = requestedDiscoverable === undefined || requestedDiscoverable === null
+        ? null
+        : Boolean(requestedDiscoverable);
     const result = await config_1.default.query(`INSERT INTO caregiver_profiles (
        user_id,
        years_of_experience,
@@ -377,7 +406,7 @@ async function upsertCaregiverProfile(userId, data) {
        qualifications,
        service_city
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11, FALSE),$12,$13,$14,$15,$16,$17)
      ON CONFLICT (user_id) DO UPDATE SET
        years_of_experience       = EXCLUDED.years_of_experience,
        specializations           = EXCLUDED.specializations,
@@ -388,7 +417,7 @@ async function upsertCaregiverProfile(userId, data) {
        hourly_rate               = EXCLUDED.hourly_rate,
        daily_rate                = EXCLUDED.daily_rate,
        bio                       = EXCLUDED.bio,
-       is_discoverable           = EXCLUDED.is_discoverable,
+       is_discoverable           = COALESCE($11, caregiver_profiles.is_discoverable),
        professional_role         = COALESCE(EXCLUDED.professional_role, caregiver_profiles.professional_role),
        dementia_experience_years = COALESCE(EXCLUDED.dementia_experience_years, caregiver_profiles.dementia_experience_years),
        has_dementia_training     = COALESCE(EXCLUDED.has_dementia_training, caregiver_profiles.has_dementia_training),
@@ -407,7 +436,7 @@ async function upsertCaregiverProfile(userId, data) {
         data.hourly_rate ?? data.hourlyRate ?? null,
         data.daily_rate ?? data.dailyRate ?? null,
         data.bio ?? data.aboutMe ?? null,
-        data.is_discoverable ?? data.isDiscoverable ?? true,
+        normalizedDiscoverable,
         data.professional_role ?? data.professionalRole ?? null,
         data.dementia_experience_years ?? data.dementiaExperienceYears ?? 0,
         data.has_dementia_training ?? data.hasDementiaTraining ?? false,
@@ -453,6 +482,7 @@ async function getCaregiverProfile(caregiverId, requestingUserId) {
     const row = result.rows[0];
     return {
         ...row,
+        preferred_language: (0, languages_1.resolvePreferredLanguage)(row.preferred_language),
         rating: row.rating_count > 0 && row.rating != null ? parseFloat(row.rating) : null,
         ratingCount: parseInt(row.rating_count, 10) || 0,
         professionalRole: row.professional_role,
@@ -531,7 +561,7 @@ async function deleteAccount(userId) {
     try {
         await client.query('BEGIN');
         // 1. Fetch user
-        const userRes = await client.query('SELECT id, role, phone, email, is_active FROM users WHERE id = $1 FOR UPDATE', [userId]);
+        const userRes = await client.query('SELECT id, role, phone, email, firebase_uid, is_active FROM users WHERE id = $1 FOR UPDATE', [userId]);
         const user = userRes.rows[0];
         if (!user || !user.is_active) {
             throw new AppError_1.AppError('USER_NOT_FOUND', 'Active user not found', 404);
@@ -548,14 +578,30 @@ async function deleteAccount(userId) {
         await client.query(`UPDATE patient_assignments
        SET is_active = FALSE
        WHERE relationship_id IN (SELECT id FROM caregiver_relationships WHERE caregiver_id = $1)`, [userId]);
-        await client.query(`UPDATE care_requests SET status = 'DECLINED', updated_at = NOW() WHERE caregiver_id = $1 AND status = 'PENDING'`, [userId]);
         // 4. Resolve Patient dependencies
+        let affectedCircleIds = [];
         if (user.role === 'PATIENT') {
+            const associatedCircles = await client.query('SELECT circle_id FROM patient_circle_associations WHERE patient_id = $1', [userId]);
+            affectedCircleIds = associatedCircles.rows.map((row) => row.circle_id);
             await client.query(`UPDATE patient_assignments SET is_active = FALSE WHERE patient_id = $1`, [userId]);
             await client.query(`DELETE FROM safe_zone_monitors WHERE patient_id = $1`, [userId]);
+            if (affectedCircleIds.length > 0) {
+                // Deactivate zones that no longer monitor any Patient, retaining configuration.
+                await client.query(`UPDATE safe_zones z
+           SET is_active = FALSE, updated_at = NOW()
+           WHERE z.circle_id = ANY($1::uuid[])
+             AND z.is_active = TRUE
+             AND NOT EXISTS (
+               SELECT 1 FROM safe_zone_monitors szm WHERE szm.safe_zone_id = z.id
+             )`, [affectedCircleIds]);
+            }
             await client.query(`DELETE FROM patient_circle_associations WHERE patient_id = $1`, [userId]);
-            await client.query(`UPDATE care_requests SET status = 'CANCELLED', updated_at = NOW() WHERE patient_id = $1 AND status = 'PENDING'`, [userId]);
+            await client.query(`UPDATE care_requests SET status = 'WITHDRAWN', updated_at = NOW() WHERE patient_id = $1 AND status = 'PENDING'`, [userId]);
         }
+        // Pending requests initiated by this account are withdrawn; requests where this
+        // account is the requested caregiver are declined because the caregiver is unavailable.
+        await client.query(`UPDATE care_requests SET status = 'WITHDRAWN', updated_at = NOW() WHERE requester_id = $1 AND status = 'PENDING'`, [userId]);
+        await client.query(`UPDATE care_requests SET status = 'DECLINED', updated_at = NOW() WHERE caregiver_id = $1 AND status = 'PENDING'`, [userId]);
         // 5. Clean up circle memberships and permissions for non-owner
         const memberships = await client.query(`SELECT id FROM care_circle_members WHERE user_id = $1`, [userId]);
         for (const m of memberships.rows) {
@@ -567,9 +613,9 @@ async function deleteAccount(userId) {
         await client.query(`UPDATE circle_invitations SET status = 'REVOKED' WHERE created_by = $1 AND status = 'ACTIVE'`, [userId]);
         // 6. Invalidate sessions and registered devices
         await client.query(`DELETE FROM device_registry WHERE user_id = $1`, [userId]);
-        // 7. Remove profiles and state tables
-        await client.query(`DELETE FROM patient_states WHERE patient_id = $1`, [userId]).catch(() => { });
-        await client.query(`DELETE FROM patient_threads WHERE patient_id = $1`, [userId]).catch(() => { });
+        // 7. Remove profiles and state tables. Failures here must abort the transaction
+        // rather than leave a partially deleted account.
+        await client.query(`DELETE FROM patient_states WHERE patient_id = $1`, [userId]);
         await client.query(`DELETE FROM patient_profiles WHERE user_id = $1`, [userId]);
         await client.query(`DELETE FROM caregiver_profiles WHERE user_id = $1`, [userId]);
         await client.query(`DELETE FROM family_profiles WHERE user_id = $1`, [userId]);
@@ -586,7 +632,13 @@ async function deleteAccount(userId) {
            updated_at = NOW()
        WHERE id = $1`, [userId, delPrefix, delPrefix]);
         await client.query('COMMIT');
-        // 9. Remove from Firebase Auth to permit clean phone re-registration
+        // 9. Live sockets for the deleted account are terminated, and remaining Circle
+        // participants are resynchronized if a Patient's access was removed.
+        await (0, socketRooms_1.disconnectUserSockets)(userId);
+        for (const circleId of new Set(affectedCircleIds)) {
+            await (0, socketRooms_1.syncCircleSocketRooms)(circleId);
+        }
+        // 10. Remove from Firebase Auth to permit clean phone re-registration
         if (user.firebase_uid && !user.firebase_uid.startsWith('mock-') && !user.firebase_uid.startsWith('DEL_')) {
             try {
                 await firebase_1.adminAuth.deleteUser(user.firebase_uid);
@@ -612,24 +664,25 @@ async function changePhoneNumber(userId, newPhone, newPhoneToken) {
     if (!cleanPhone || cleanPhone.length < 8) {
         throw new AppError_1.AppError('VALIDATION_ERROR', 'A valid phone number is required', 400);
     }
+    if (!newPhoneToken || !newPhoneToken.trim()) {
+        throw new AppError_1.AppError('VERIFICATION_TOKEN_REQUIRED', 'A verified Firebase phone token is required to change phone numbers', 400);
+    }
     let verifiedPhone = cleanPhone;
     let newFirebaseUid;
-    if (newPhoneToken) {
-        try {
-            if (newPhoneToken.startsWith('mock-dev-')) {
-                verifiedPhone = cleanPhone;
-            }
-            else {
-                const decoded = await firebase_1.adminAuth.verifyIdToken(newPhoneToken);
-                if (decoded.phone_number) {
-                    verifiedPhone = decoded.phone_number;
-                }
-                newFirebaseUid = decoded.uid;
-            }
+    try {
+        if (newPhoneToken.startsWith('mock-dev-') && (0, devAuth_1.isDevAuthBypassAllowed)()) {
+            verifiedPhone = cleanPhone;
         }
-        catch {
-            throw new AppError_1.AppError('UNAUTHORIZED', 'Invalid or expired phone verification token', 401);
+        else {
+            const decoded = await firebase_1.adminAuth.verifyIdToken(newPhoneToken);
+            if (decoded.phone_number) {
+                verifiedPhone = decoded.phone_number;
+            }
+            newFirebaseUid = decoded.uid;
         }
+    }
+    catch {
+        throw new AppError_1.AppError('UNAUTHORIZED', 'Invalid or expired phone verification token', 401);
     }
     const client = await config_1.default.connect();
     try {

@@ -1,6 +1,12 @@
 import pool from '../../db/config';
 import { adminAuth } from '../../config/firebase';
 import { AppError } from '../../shared/errors/AppError';
+import { resolvePreferredLanguage } from '../../shared/constants/languages';
+import { isDevAuthBypassAllowed } from '../../shared/utils/devAuth';
+import {
+  disconnectUserSockets,
+  syncCircleSocketRooms,
+} from '../../shared/realtime/socketRooms';
 import { User, UserMeResult, UserRole } from '../../shared/types';
 
 // ─── Users ───────────────────────────────────────────────────────────────────
@@ -15,24 +21,71 @@ export async function getMe(userId: string): Promise<UserMeResult> {
 
   let hasPatientProfile = false;
   let patientOnboardingSource: string | null = null;
+  let patientCareMode: 'SELF' | 'ASSISTED' | null = null;
+  let canManageOwnRoutines: boolean | null = null;
+  let canFindCaregivers: boolean | null = null;
+  let locationSharingEnabled: boolean | null = null;
+  let hasActiveCareCircle = false;
   let hasCaregiverProfile = false;
   let hasFamilyProfile = false;
+  let profileSubmitted = Boolean((user as any).onboarding_complete);
   let relationships: any[] = [];
 
   try {
-    // Check which profile rows exist for this user
+    // Check which profile rows exist and whether role-specific onboarding details were submitted
     const profileCheck = await pool.query(
       `SELECT 
          EXISTS(SELECT 1 FROM patient_profiles WHERE user_id = $1) AS has_patient_profile,
-         (SELECT onboarding_source FROM patient_profiles WHERE user_id = $1) AS patient_onboarding_source,
+         (pp.living_arrangement IS NOT NULL OR pp.severity_level IS NOT NULL) AS patient_profile_submitted,
+         pp.onboarding_source AS patient_onboarding_source,
+         pp.care_mode AS patient_care_mode,
+         pp.can_manage_own_routines AS can_manage_own_routines,
+         pp.can_find_caregivers AS can_find_caregivers,
+         pp.location_sharing_enabled AS location_sharing_enabled,
+         EXISTS(
+           SELECT 1 FROM patient_circle_associations pca
+           JOIN care_circles c ON pca.circle_id = c.id
+           WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+         ) AS has_active_care_circle,
          EXISTS(SELECT 1 FROM caregiver_profiles WHERE user_id = $1) AS has_caregiver_profile,
-         EXISTS(SELECT 1 FROM family_profiles WHERE user_id = $1) AS has_family_profile`,
+         (cp.professional_role IS NOT NULL) AS caregiver_profile_submitted,
+         EXISTS(SELECT 1 FROM family_profiles WHERE user_id = $1) AS has_family_profile,
+         (fp.relation_label IS NOT NULL OR fp.proximity IS NOT NULL) AS family_profile_submitted
+       FROM (SELECT $1::uuid AS uid) base
+       LEFT JOIN patient_profiles pp ON pp.user_id = base.uid
+       LEFT JOIN caregiver_profiles cp ON cp.user_id = base.uid
+       LEFT JOIN family_profiles fp ON fp.user_id = base.uid`,
       [userId],
     );
-    hasPatientProfile = Boolean(profileCheck.rows[0]?.has_patient_profile);
-    patientOnboardingSource = profileCheck.rows[0]?.patient_onboarding_source || null;
-    hasCaregiverProfile = Boolean(profileCheck.rows[0]?.has_caregiver_profile);
-    hasFamilyProfile = Boolean(profileCheck.rows[0]?.has_family_profile);
+    const pr = profileCheck.rows[0];
+    hasPatientProfile = Boolean(pr?.has_patient_profile);
+    patientOnboardingSource = pr?.patient_onboarding_source || null;
+    hasActiveCareCircle = Boolean(pr?.has_active_care_circle);
+    if (hasPatientProfile) {
+      patientCareMode =
+        pr?.patient_care_mode === 'ASSISTED' || pr?.patient_care_mode === 'SELF'
+          ? pr.patient_care_mode
+          : (patientOnboardingSource === 'FAMILY' || hasActiveCareCircle ? 'ASSISTED' : 'SELF');
+      canManageOwnRoutines =
+        pr?.can_manage_own_routines !== undefined && pr?.can_manage_own_routines !== null
+          ? Boolean(pr.can_manage_own_routines)
+          : patientOnboardingSource !== 'FAMILY';
+      canFindCaregivers =
+        pr?.can_find_caregivers !== undefined && pr?.can_find_caregivers !== null
+          ? Boolean(pr.can_find_caregivers)
+          : patientOnboardingSource !== 'FAMILY';
+      locationSharingEnabled =
+        pr?.location_sharing_enabled !== undefined && pr?.location_sharing_enabled !== null
+          ? Boolean(pr.location_sharing_enabled)
+          : true;
+    }
+    hasCaregiverProfile = Boolean(pr?.has_caregiver_profile);
+    hasFamilyProfile = Boolean(pr?.has_family_profile);
+    profileSubmitted =
+      Boolean((user as any).onboarding_complete) ||
+      Boolean(pr?.patient_profile_submitted) ||
+      Boolean(pr?.caregiver_profile_submitted) ||
+      Boolean(pr?.family_profile_submitted);
   } catch (err) {
     console.error('[getMe] Error checking profiles:', err);
   }
@@ -93,7 +146,7 @@ export async function getMe(userId: string): Promise<UserMeResult> {
     console.error('[getMe] Error checking canonical relationships:', err);
   }
 
-  // Resolve active domain role based on verified domain context
+  // Resolve active domain role based on verified domain context (fail closed for unknown roles)
   let activeRole: UserRole | 'NEW_USER' = 'NEW_USER';
   if (hasPatientProfile) {
     activeRole = 'PATIENT';
@@ -101,12 +154,15 @@ export async function getMe(userId: string): Promise<UserMeResult> {
     activeRole = 'CAREGIVER';
   } else if (hasFamilyProfile || relationships.some((r: any) => r.related_user_id === userId && ['FAMILY_CLOSE', 'FAMILY_EXTENDED', 'GUARDIAN'].includes(r.relationship_type))) {
     activeRole = 'FAMILY';
-  } else if (user.role) {
+  } else if (user.role === 'PATIENT' || user.role === 'CAREGIVER' || user.role === 'FAMILY') {
     activeRole = user.role;
   }
 
   return {
-    user,
+    user: {
+      ...user,
+      preferred_language: resolvePreferredLanguage(user.preferred_language),
+    },
     activeRole,
     careContext: {
       relationships,
@@ -115,6 +171,12 @@ export async function getMe(userId: string): Promise<UserMeResult> {
         hasCaregiverProfile,
         hasFamilyProfile,
         patientOnboardingSource,
+        patientCareMode,
+        canManageOwnRoutines,
+        canFindCaregivers,
+        locationSharingEnabled,
+        hasActiveCareCircle,
+        profileSubmitted,
       },
     },
   };
@@ -151,27 +213,62 @@ export async function updateMe(
     `UPDATE users SET ${fields.join(', ')} WHERE id = $${i} RETURNING *`,
     values,
   );
-  return result.rows[0];
+  const updatedUser = result.rows[0] as User;
+  return {
+    ...updatedUser,
+    preferred_language: resolvePreferredLanguage(updatedUser.preferred_language),
+  };
 }
 
 // ─── Patient Profile ─────────────────────────────────────────────────────────
 
 export async function upsertPatientProfile(userId: string, data: any) {
-  const cleanPhone = data.emergency_contact_phone !== undefined
-    ? (data.emergency_contact_phone || '').trim()
-    : undefined;
+  const normalizeOptionalText = (val: any): string | null | undefined => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    const trimmed = String(val).trim();
+    return trimmed === '' ? null : trimmed;
+  };
+
+  const cleanDob = normalizeOptionalText(data.date_of_birth);
+  if (cleanDob !== undefined && cleanDob !== null) {
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(cleanDob) ||
+      Number.isNaN(Date.parse(cleanDob)) ||
+      new Date(cleanDob).toISOString().slice(0, 10) !== cleanDob ||
+      new Date(cleanDob) > new Date()
+    ) {
+      throw new AppError('VALIDATION_ERROR', 'date_of_birth must be a valid past YYYY-MM-DD date', 422);
+    }
+  }
+
+  const cleanEmergName = normalizeOptionalText(data.emergency_contact_name);
+  const cleanEmergPhone = normalizeOptionalText(data.emergency_contact_phone);
+  if (cleanEmergPhone !== undefined && cleanEmergPhone !== null) {
+    const digits = cleanEmergPhone.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      throw new AppError('VALIDATION_ERROR', 'Emergency contact phone number must contain 7 to 15 digits', 422);
+    }
+  }
+  const cleanEmergRel = normalizeOptionalText(data.emergency_contact_relation);
+  const cleanCity =
+    data.city !== undefined
+      ? normalizeOptionalText(data.city)
+      : normalizeOptionalText(data.location);
+  const cleanGender = normalizeOptionalText(data.gender);
+  const cleanLiving = normalizeOptionalText(data.living_arrangement);
 
   // If user personal identity fields are provided, update the users table
   const userUpdates: string[] = [];
   const userParams: any[] = [];
   let pIdx = 1;
-  if (data.name !== undefined) { userUpdates.push(`name = $${pIdx++}`); userParams.push(data.name); }
-  if (data.date_of_birth !== undefined) { userUpdates.push(`date_of_birth = $${pIdx++}`); userParams.push(data.date_of_birth); }
-  if (data.gender !== undefined) { userUpdates.push(`gender = $${pIdx++}`); userParams.push(data.gender); }
+  if (data.name !== undefined) { userUpdates.push(`name = $${pIdx++}`); userParams.push(String(data.name).trim()); }
+  if (cleanDob !== undefined) { userUpdates.push(`date_of_birth = $${pIdx++}`); userParams.push(cleanDob); }
+  if (cleanGender !== undefined) { userUpdates.push(`gender = $${pIdx++}`); userParams.push(cleanGender); }
   if (data.preferred_language !== undefined) { userUpdates.push(`preferred_language = $${pIdx++}`); userParams.push(data.preferred_language); }
-  if (data.city !== undefined || data.location !== undefined) { 
-    userUpdates.push(`city = $${pIdx++}`); 
-    userParams.push(data.city ?? data.location); 
+  if (cleanCity !== undefined) {
+    userUpdates.push(`city = $${pIdx++}`);
+    userParams.push(cleanCity);
   }
 
   if (userUpdates.length > 0) {
@@ -185,18 +282,56 @@ export async function upsertPatientProfile(userId: string, data: any) {
   const existingRes = await pool.query('SELECT * FROM patient_profiles WHERE user_id = $1', [userId]);
   const existing = existingRes.rows[0];
 
-  const emergName = data.emergency_contact_name !== undefined ? data.emergency_contact_name : (existing?.emergency_contact_name ?? null);
-  const emergPhone = cleanPhone !== undefined ? cleanPhone : (existing?.emergency_contact_phone ?? null);
-  const emergRel = data.emergency_contact_relation !== undefined ? data.emergency_contact_relation : (existing?.emergency_contact_relation ?? null);
+  const emergName = cleanEmergName !== undefined ? cleanEmergName : (existing?.emergency_contact_name ?? null);
+  const emergPhone = cleanEmergPhone !== undefined ? cleanEmergPhone : (existing?.emergency_contact_phone ?? null);
+  const emergRel = cleanEmergRel !== undefined ? cleanEmergRel : (existing?.emergency_contact_relation ?? null);
+  const emergClearedOrChanged =
+    cleanEmergPhone !== undefined && cleanEmergPhone !== (existing?.emergency_contact_phone ?? null);
+  const emergUserId = emergClearedOrChanged ? null : (existing?.emergency_contact_user_id ?? null);
+  const emergStatus = emergClearedOrChanged ? 'UNLINKED' : (existing?.emergency_contact_status ?? 'UNLINKED');
+
   const diagnosis = data.diagnosis !== undefined ? data.diagnosis : (existing?.diagnosis ?? null);
   const diagnosisDate = data.diagnosis_date !== undefined ? data.diagnosis_date : (existing?.diagnosis_date ?? null);
   const severityLevel = data.severity_level !== undefined ? data.severity_level : (existing?.severity_level ?? null);
-  const livingArrangement = data.living_arrangement !== undefined ? data.living_arrangement : (existing?.living_arrangement ?? null);
+  const livingArrangement = cleanLiving !== undefined ? cleanLiving : (existing?.living_arrangement ?? null);
   const careNeeds = data.care_needs !== undefined ? data.care_needs : (existing?.care_needs ?? []);
   const safetyConcerns = data.safety_concerns !== undefined ? data.safety_concerns : (existing?.safety_concerns ?? []);
   const commPrefs = data.communication_preferences !== undefined ? data.communication_preferences : (existing?.communication_preferences ?? []);
   const otherConds = data.other_conditions !== undefined ? data.other_conditions : (existing?.other_conditions ?? []);
-  const onboardingSource = data.onboarding_source !== undefined ? data.onboarding_source : (existing?.onboarding_source ?? 'SELF');
+  const onboardingSource = existing?.onboarding_source ?? (data.onboarding_source || 'SELF');
+  const careMode = existing?.care_mode ?? (onboardingSource === 'FAMILY' ? 'ASSISTED' : 'SELF');
+  const canManageOwnRoutines =
+    existing?.can_manage_own_routines !== undefined && existing?.can_manage_own_routines !== null
+      ? Boolean(existing.can_manage_own_routines)
+      : onboardingSource !== 'FAMILY';
+  const canFindCaregivers =
+    existing?.can_find_caregivers !== undefined && existing?.can_find_caregivers !== null
+      ? Boolean(existing.can_find_caregivers)
+      : onboardingSource !== 'FAMILY';
+  const locationSharingEnabled =
+    existing?.location_sharing_enabled !== undefined && existing?.location_sharing_enabled !== null
+      ? Boolean(existing.location_sharing_enabled)
+      : true;
+  const existingTakesMedication: boolean | null =
+    existing?.takes_medication !== undefined ? existing.takes_medication : null;
+  const takesMedication: boolean | null =
+    data.takes_medication !== undefined ? data.takes_medication : existingTakesMedication;
+
+  if (
+    takesMedication === false &&
+    data.medications !== undefined &&
+    Array.isArray(data.medications) &&
+    data.medications.length > 0
+  ) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      'medications must be empty when takes_medication is false',
+      422,
+    );
+  }
+
+  // Distinguish omitted `medications` (preserves existing records/schedules)
+  // from an intentionally submitted `[]` or non-empty medication array.
   const medications = data.medications !== undefined 
     ? JSON.stringify(data.medications) 
     : (existing?.medications ? (typeof existing.medications === 'string' ? existing.medications : JSON.stringify(existing.medications)) : '[]');
@@ -225,22 +360,27 @@ export async function upsertPatientProfile(userId: string, data: any) {
        communication_preferences,
        other_conditions,
        onboarding_source,
+       takes_medication,
        medications,
        known_triggers,
        comfort_items,
        favourite_songs,
        cognitive_baseline_date,
-       nimhans_patient_id
+       nimhans_patient_id,
+       care_mode,
+       can_manage_own_routines,
+       can_find_caregivers,
+       location_sharing_enabled
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
      )
      ON CONFLICT (user_id) DO UPDATE SET
        emergency_contact_name     = EXCLUDED.emergency_contact_name,
        emergency_contact_phone    = EXCLUDED.emergency_contact_phone,
        emergency_contact_relation = EXCLUDED.emergency_contact_relation,
-       emergency_contact_user_id  = COALESCE(EXCLUDED.emergency_contact_user_id, patient_profiles.emergency_contact_user_id),
-       emergency_contact_status   = COALESCE(EXCLUDED.emergency_contact_status, patient_profiles.emergency_contact_status),
+       emergency_contact_user_id  = EXCLUDED.emergency_contact_user_id,
+       emergency_contact_status   = EXCLUDED.emergency_contact_status,
        diagnosis                  = EXCLUDED.diagnosis,
        diagnosis_date             = EXCLUDED.diagnosis_date,
        severity_level             = EXCLUDED.severity_level,
@@ -249,7 +389,8 @@ export async function upsertPatientProfile(userId: string, data: any) {
        safety_concerns            = EXCLUDED.safety_concerns,
        communication_preferences  = EXCLUDED.communication_preferences,
        other_conditions           = EXCLUDED.other_conditions,
-       onboarding_source          = EXCLUDED.onboarding_source,
+       onboarding_source          = patient_profiles.onboarding_source,
+       takes_medication           = EXCLUDED.takes_medication,
        medications                = EXCLUDED.medications,
        known_triggers             = EXCLUDED.known_triggers,
        comfort_items              = EXCLUDED.comfort_items,
@@ -263,8 +404,8 @@ export async function upsertPatientProfile(userId: string, data: any) {
       emergName,
       emergPhone,
       emergRel,
-      existing?.emergency_contact_user_id ?? null,
-      existing?.emergency_contact_status ?? 'UNLINKED',
+      emergUserId,
+      emergStatus,
       diagnosis,
       diagnosisDate,
       severityLevel,
@@ -274,12 +415,17 @@ export async function upsertPatientProfile(userId: string, data: any) {
       commPrefs,
       otherConds,
       onboardingSource,
+      takesMedication,
       medications,
       knownTriggers,
       comfortItems,
       favouriteSongs,
       cogDate,
       nimhansId,
+      careMode,
+      canManageOwnRoutines,
+      canFindCaregivers,
+      locationSharingEnabled,
     ],
   );
 
@@ -302,14 +448,10 @@ export async function upsertPatientProfile(userId: string, data: any) {
   const hasSeverity = isFieldValid(fullProfile.severity_level);
   const hasCareNeeds = isFieldValid(fullProfile.care_needs);
   const hasSafety = isFieldValid(fullProfile.safety_concerns);
-  const hasEmergName = isFieldValid(fullProfile.emergency_contact_name);
-  const hasEmergPhone = isFieldValid(fullProfile.emergency_contact_phone);
-  const hasEmergRel = isFieldValid(fullProfile.emergency_contact_relation);
 
   const isComplete =
     hasName && hasDob && hasGender && hasLang && hasLocation &&
-    hasLiving && hasSeverity && hasCareNeeds && hasSafety &&
-    hasEmergName && hasEmergPhone && hasEmergRel;
+    hasLiving && hasSeverity && hasCareNeeds && hasSafety;
 
   if (isComplete) {
     await pool.query(
@@ -326,7 +468,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
 
 export async function getPatientProfile(patientId: string) {
   const result = await pool.query(
-    `SELECT pp.*, u.name, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.gender
+    `SELECT pp.*, u.name, u.phone, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.gender
      FROM users u
      LEFT JOIN patient_profiles pp ON pp.user_id = u.id
      WHERE u.id = $1`,
@@ -337,9 +479,10 @@ export async function getPatientProfile(patientId: string) {
   return {
     user_id: patientId,
     name: row.name || '',
+    phone: row.phone || null,
     photo_url: row.photo_url || null,
     city: row.city || '',
-    preferred_language: row.preferred_language || 'English',
+    preferred_language: resolvePreferredLanguage(row.preferred_language),
     date_of_birth: row.date_of_birth ? String(row.date_of_birth).split('T')[0] : null,
     gender: row.gender || '',
     emergency_contact_name: row.emergency_contact_name || '',
@@ -354,6 +497,23 @@ export async function getPatientProfile(patientId: string) {
     communication_preferences: row.communication_preferences || [],
     other_conditions: row.other_conditions || [],
     onboarding_source: row.onboarding_source || 'SELF',
+    care_mode:
+      row.care_mode === 'ASSISTED' || row.care_mode === 'SELF'
+        ? row.care_mode
+        : (row.onboarding_source === 'FAMILY' ? 'ASSISTED' : 'SELF'),
+    can_manage_own_routines:
+      row.can_manage_own_routines !== undefined && row.can_manage_own_routines !== null
+        ? Boolean(row.can_manage_own_routines)
+        : row.onboarding_source !== 'FAMILY',
+    can_find_caregivers:
+      row.can_find_caregivers !== undefined && row.can_find_caregivers !== null
+        ? Boolean(row.can_find_caregivers)
+        : row.onboarding_source !== 'FAMILY',
+    location_sharing_enabled:
+      row.location_sharing_enabled !== undefined && row.location_sharing_enabled !== null
+        ? Boolean(row.location_sharing_enabled)
+        : true,
+    takes_medication: row.takes_medication ?? null,
     medications: typeof row.medications === 'string' ? JSON.parse(row.medications) : (row.medications || []),
     known_triggers: row.known_triggers || [],
     comfort_items: row.comfort_items || [],
@@ -364,9 +524,138 @@ export async function getPatientProfile(patientId: string) {
   };
 }
 
+export async function updatePatientCapabilities(
+  userId: string,
+  dto: {
+    can_manage_own_routines?: boolean;
+    can_find_caregivers?: boolean;
+    location_sharing_enabled?: boolean;
+  },
+) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const profRes = await client.query(
+      `SELECT pp.*, EXISTS(
+         SELECT 1 FROM patient_circle_associations pca
+         JOIN care_circles c ON pca.circle_id = c.id
+         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+       ) AS has_active_circle
+       FROM patient_profiles pp
+       WHERE pp.user_id = $1
+       FOR UPDATE`,
+      [userId],
+    );
+    const prof = profRes.rows[0];
+    if (!prof) {
+      throw new AppError('NOT_FOUND', 'Patient profile not found', 404);
+    }
+
+    const provenance = prof.onboarding_source || 'SELF';
+    const requestingRoutineChange = dto.can_manage_own_routines !== undefined;
+    const requestingDiscoveryChange = dto.can_find_caregivers !== undefined;
+
+    // Protect assisted-onboarded vulnerable accounts: they cannot self-escalate routine/discovery CRUD
+    // outside a consented care-circle / representative flow, while location_sharing_enabled remains patient-controlled.
+    if (provenance === 'FAMILY' && (requestingRoutineChange || requestingDiscoveryChange)) {
+      throw new AppError(
+        'ASSISTED_CAPABILITY_REQUIRES_CARE_CIRCLE_APPROVAL',
+        'Routine management and caregiver discovery preferences for assisted accounts require Care Circle approval.',
+        403,
+      );
+    }
+
+    const currentManage =
+      prof.can_manage_own_routines !== undefined && prof.can_manage_own_routines !== null
+        ? Boolean(prof.can_manage_own_routines)
+        : provenance !== 'FAMILY';
+    const currentFind =
+      prof.can_find_caregivers !== undefined && prof.can_find_caregivers !== null
+        ? Boolean(prof.can_find_caregivers)
+        : provenance !== 'FAMILY';
+    const currentLocationSharing =
+      prof.location_sharing_enabled !== undefined && prof.location_sharing_enabled !== null
+        ? Boolean(prof.location_sharing_enabled)
+        : true;
+
+    const nextManage =
+      dto.can_manage_own_routines !== undefined ? dto.can_manage_own_routines : currentManage;
+    const nextFind =
+      dto.can_find_caregivers !== undefined ? dto.can_find_caregivers : currentFind;
+    const nextLocationSharing =
+      dto.location_sharing_enabled !== undefined ? dto.location_sharing_enabled : currentLocationSharing;
+
+    const careMode =
+      prof.care_mode === 'ASSISTED' || prof.care_mode === 'SELF'
+        ? prof.care_mode
+        : (prof.has_active_circle || provenance === 'FAMILY' ? 'ASSISTED' : 'SELF');
+
+    await client.query(
+      `UPDATE patient_profiles
+       SET can_manage_own_routines = $2,
+           can_find_caregivers = $3,
+           location_sharing_enabled = $4,
+           updated_at = NOW()
+       WHERE user_id = $1`,
+      [userId, nextManage, nextFind, nextLocationSharing],
+    );
+
+    const activeCircleRes = await client.query(
+      `SELECT pca.circle_id FROM patient_circle_associations pca
+       JOIN care_circles c ON pca.circle_id = c.id
+       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+       LIMIT 1`,
+      [userId],
+    );
+    const activeCircleId = activeCircleRes.rows[0]?.circle_id ?? null;
+
+    await client.query(
+      `INSERT INTO patient_capability_audit_logs (
+         patient_id, changed_by, source, circle_id,
+         care_mode, can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+       )
+       VALUES ($1, $1, 'PATIENT_SETTINGS_UPDATE', $2, $3, $4, $5, $6)`,
+      [userId, activeCircleId, careMode, nextManage, nextFind, nextLocationSharing],
+    );
+
+    await client.query('COMMIT');
+
+    const updated = {
+      care_mode: careMode,
+      can_manage_own_routines: nextManage,
+      can_find_caregivers: nextFind,
+      location_sharing_enabled: nextLocationSharing,
+      onboarding_source: provenance,
+    };
+
+    try {
+      const { io } = await import('../../server');
+      io.to(`user:${userId}`).emit('patient:capabilities_updated', {
+        careMode,
+        canManageOwnRoutines: nextManage,
+        canFindCaregivers: nextFind,
+        locationSharingEnabled: nextLocationSharing,
+      });
+    } catch (_) {}
+
+    return updated;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 // ─── Caregiver Profile ───────────────────────────────────────────────────────
 
 export async function upsertCaregiverProfile(userId: string, data: any) {
+  const requestedDiscoverable = data.is_discoverable ?? data.isDiscoverable;
+  const normalizedDiscoverable = requestedDiscoverable === undefined || requestedDiscoverable === null
+    ? null
+    : Boolean(requestedDiscoverable);
+
   const result = await pool.query(
     `INSERT INTO caregiver_profiles (
        user_id,
@@ -387,7 +676,7 @@ export async function upsertCaregiverProfile(userId: string, data: any) {
        qualifications,
        service_city
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11, FALSE),$12,$13,$14,$15,$16,$17)
      ON CONFLICT (user_id) DO UPDATE SET
        years_of_experience       = EXCLUDED.years_of_experience,
        specializations           = EXCLUDED.specializations,
@@ -398,7 +687,7 @@ export async function upsertCaregiverProfile(userId: string, data: any) {
        hourly_rate               = EXCLUDED.hourly_rate,
        daily_rate                = EXCLUDED.daily_rate,
        bio                       = EXCLUDED.bio,
-       is_discoverable           = EXCLUDED.is_discoverable,
+       is_discoverable           = COALESCE($11, caregiver_profiles.is_discoverable),
        professional_role         = COALESCE(EXCLUDED.professional_role, caregiver_profiles.professional_role),
        dementia_experience_years = COALESCE(EXCLUDED.dementia_experience_years, caregiver_profiles.dementia_experience_years),
        has_dementia_training     = COALESCE(EXCLUDED.has_dementia_training, caregiver_profiles.has_dementia_training),
@@ -418,7 +707,7 @@ export async function upsertCaregiverProfile(userId: string, data: any) {
       data.hourly_rate ?? data.hourlyRate ?? null,
       data.daily_rate ?? data.dailyRate ?? null,
       data.bio ?? data.aboutMe ?? null,
-      data.is_discoverable ?? data.isDiscoverable ?? true,
+      normalizedDiscoverable,
       data.professional_role ?? data.professionalRole ?? null,
       data.dementia_experience_years ?? data.dementiaExperienceYears ?? 0,
       data.has_dementia_training ?? data.hasDementiaTraining ?? false,
@@ -473,6 +762,7 @@ export async function getCaregiverProfile(caregiverId: string, requestingUserId?
   const row = result.rows[0];
   return {
     ...row,
+    preferred_language: resolvePreferredLanguage(row.preferred_language),
     rating: row.rating_count > 0 && row.rating != null ? parseFloat(row.rating) : null,
     ratingCount: parseInt(row.rating_count, 10) || 0,
     professionalRole: row.professional_role,
@@ -564,7 +854,7 @@ export async function deleteAccount(userId: string) {
 
     // 1. Fetch user
     const userRes = await client.query(
-      'SELECT id, role, phone, email, is_active FROM users WHERE id = $1 FOR UPDATE',
+      'SELECT id, role, phone, email, firebase_uid, is_active FROM users WHERE id = $1 FOR UPDATE',
       [userId]
     );
     const user = userRes.rows[0];
@@ -598,13 +888,15 @@ export async function deleteAccount(userId: string) {
        WHERE relationship_id IN (SELECT id FROM caregiver_relationships WHERE caregiver_id = $1)`,
       [userId]
     );
-    await client.query(
-      `UPDATE care_requests SET status = 'DECLINED', updated_at = NOW() WHERE caregiver_id = $1 AND status = 'PENDING'`,
-      [userId]
-    );
-
     // 4. Resolve Patient dependencies
+    let affectedCircleIds: string[] = [];
     if (user.role === 'PATIENT') {
+      const associatedCircles = await client.query(
+        'SELECT circle_id FROM patient_circle_associations WHERE patient_id = $1',
+        [userId]
+      );
+      affectedCircleIds = associatedCircles.rows.map((row: any) => row.circle_id);
+
       await client.query(
         `UPDATE patient_assignments SET is_active = FALSE WHERE patient_id = $1`,
         [userId]
@@ -613,15 +905,39 @@ export async function deleteAccount(userId: string) {
         `DELETE FROM safe_zone_monitors WHERE patient_id = $1`,
         [userId]
       );
+      if (affectedCircleIds.length > 0) {
+        // Deactivate zones that no longer monitor any Patient, retaining configuration.
+        await client.query(
+          `UPDATE safe_zones z
+           SET is_active = FALSE, updated_at = NOW()
+           WHERE z.circle_id = ANY($1::uuid[])
+             AND z.is_active = TRUE
+             AND NOT EXISTS (
+               SELECT 1 FROM safe_zone_monitors szm WHERE szm.safe_zone_id = z.id
+             )`,
+          [affectedCircleIds]
+        );
+      }
       await client.query(
         `DELETE FROM patient_circle_associations WHERE patient_id = $1`,
         [userId]
       );
       await client.query(
-        `UPDATE care_requests SET status = 'CANCELLED', updated_at = NOW() WHERE patient_id = $1 AND status = 'PENDING'`,
+        `UPDATE care_requests SET status = 'WITHDRAWN', updated_at = NOW() WHERE patient_id = $1 AND status = 'PENDING'`,
         [userId]
       );
     }
+
+    // Pending requests initiated by this account are withdrawn; requests where this
+    // account is the requested caregiver are declined because the caregiver is unavailable.
+    await client.query(
+      `UPDATE care_requests SET status = 'WITHDRAWN', updated_at = NOW() WHERE requester_id = $1 AND status = 'PENDING'`,
+      [userId]
+    );
+    await client.query(
+      `UPDATE care_requests SET status = 'DECLINED', updated_at = NOW() WHERE caregiver_id = $1 AND status = 'PENDING'`,
+      [userId]
+    );
 
     // 5. Clean up circle memberships and permissions for non-owner
     const memberships = await client.query(
@@ -646,9 +962,9 @@ export async function deleteAccount(userId: string) {
     // 6. Invalidate sessions and registered devices
     await client.query(`DELETE FROM device_registry WHERE user_id = $1`, [userId]);
 
-    // 7. Remove profiles and state tables
-    await client.query(`DELETE FROM patient_states WHERE patient_id = $1`, [userId]).catch(() => {});
-    await client.query(`DELETE FROM patient_threads WHERE patient_id = $1`, [userId]).catch(() => {});
+    // 7. Remove profiles and state tables. Failures here must abort the transaction
+    // rather than leave a partially deleted account.
+    await client.query(`DELETE FROM patient_states WHERE patient_id = $1`, [userId]);
     await client.query(`DELETE FROM patient_profiles WHERE user_id = $1`, [userId]);
     await client.query(`DELETE FROM caregiver_profiles WHERE user_id = $1`, [userId]);
     await client.query(`DELETE FROM family_profiles WHERE user_id = $1`, [userId]);
@@ -671,7 +987,14 @@ export async function deleteAccount(userId: string) {
 
     await client.query('COMMIT');
 
-    // 9. Remove from Firebase Auth to permit clean phone re-registration
+    // 9. Live sockets for the deleted account are terminated, and remaining Circle
+    // participants are resynchronized if a Patient's access was removed.
+    await disconnectUserSockets(userId);
+    for (const circleId of new Set(affectedCircleIds)) {
+      await syncCircleSocketRooms(circleId);
+    }
+
+    // 10. Remove from Firebase Auth to permit clean phone re-registration
     if (user.firebase_uid && !user.firebase_uid.startsWith('mock-') && !user.firebase_uid.startsWith('DEL_')) {
       try {
         await adminAuth.deleteUser(user.firebase_uid);
@@ -698,23 +1021,29 @@ export async function changePhoneNumber(userId: string, newPhone: string, newPho
     throw new AppError('VALIDATION_ERROR', 'A valid phone number is required', 400);
   }
 
+  if (!newPhoneToken || !newPhoneToken.trim()) {
+    throw new AppError(
+      'VERIFICATION_TOKEN_REQUIRED',
+      'A verified Firebase phone token is required to change phone numbers',
+      400,
+    );
+  }
+
   let verifiedPhone = cleanPhone;
   let newFirebaseUid: string | undefined;
 
-  if (newPhoneToken) {
-    try {
-      if (newPhoneToken.startsWith('mock-dev-')) {
-        verifiedPhone = cleanPhone;
-      } else {
-        const decoded = await adminAuth.verifyIdToken(newPhoneToken);
-        if (decoded.phone_number) {
-          verifiedPhone = decoded.phone_number;
-        }
-        newFirebaseUid = decoded.uid;
+  try {
+    if (newPhoneToken.startsWith('mock-dev-') && isDevAuthBypassAllowed()) {
+      verifiedPhone = cleanPhone;
+    } else {
+      const decoded = await adminAuth.verifyIdToken(newPhoneToken);
+      if (decoded.phone_number) {
+        verifiedPhone = decoded.phone_number;
       }
-    } catch {
-      throw new AppError('UNAUTHORIZED', 'Invalid or expired phone verification token', 401);
+      newFirebaseUid = decoded.uid;
     }
+  } catch {
+    throw new AppError('UNAUTHORIZED', 'Invalid or expired phone verification token', 401);
   }
 
   const client = await pool.connect();

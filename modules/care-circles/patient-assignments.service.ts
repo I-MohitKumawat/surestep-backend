@@ -11,6 +11,7 @@
 
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { emitRelationshipAccessChange, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 
 export class PatientAssignmentsService {
   /**
@@ -71,6 +72,18 @@ export class PatientAssignmentsService {
       [relationshipId, patientId, actorId]
     );
 
+    await syncUserSocketRooms(rel.caregiver_id);
+    await emitRelationshipAccessChange(
+      [rel.caregiver_id],
+      {
+        type: 'ASSIGNMENT_ADDED',
+        relationshipId,
+        patientId,
+        circleId: rel.circle_id,
+        caregiverId: rel.caregiver_id,
+      },
+      rel.circle_id,
+    );
     return assignRes.rows[0];
   }
 
@@ -105,6 +118,18 @@ export class PatientAssignmentsService {
       throw new AppError('ASSIGNMENT_NOT_FOUND', 'Patient assignment not found', 404);
     }
 
+    await syncUserSocketRooms(rel.caregiver_id);
+    await emitRelationshipAccessChange(
+      [rel.caregiver_id],
+      {
+        type: 'ASSIGNMENT_REVOKED',
+        relationshipId,
+        patientId,
+        circleId: rel.circle_id,
+        caregiverId: rel.caregiver_id,
+      },
+      rel.circle_id,
+    );
     return updateRes.rows[0];
   }
 

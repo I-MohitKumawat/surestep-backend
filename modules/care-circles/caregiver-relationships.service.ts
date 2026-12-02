@@ -9,6 +9,7 @@
 
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { emitRelationshipAccessChange, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 import { CaregiverNoticeDTO, TerminateCaregiverRelationshipDTO } from './care-circles.types';
 
 export class CaregiverRelationshipsService {
@@ -68,6 +69,7 @@ export class CaregiverRelationshipsService {
       [circleId, caregiverId]
     );
 
+    await syncUserSocketRooms(caregiverId);
     return insertRes.rows[0];
   }
 
@@ -105,6 +107,18 @@ export class CaregiverRelationshipsService {
       );
 
       await client.query('COMMIT');
+
+      await syncUserSocketRooms(rel.caregiver_id);
+      await emitRelationshipAccessChange(
+        [rel.caregiver_id],
+        {
+          type: 'RELATIONSHIP_SUSPENDED',
+          relationshipId,
+          circleId: rel.circle_id,
+          caregiverId: rel.caregiver_id,
+        },
+        rel.circle_id,
+      );
       return updateRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -148,6 +162,18 @@ export class CaregiverRelationshipsService {
       );
 
       await client.query('COMMIT');
+
+      await syncUserSocketRooms(rel.caregiver_id);
+      await emitRelationshipAccessChange(
+        [rel.caregiver_id],
+        {
+          type: 'RELATIONSHIP_RESTORED',
+          relationshipId,
+          circleId: rel.circle_id,
+          caregiverId: rel.caregiver_id,
+        },
+        rel.circle_id,
+      );
       return updateRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -196,6 +222,19 @@ export class CaregiverRelationshipsService {
         await client.query('UPDATE patient_assignments SET is_active = FALSE WHERE relationship_id = $1', [relationshipId]);
 
         await client.query('COMMIT');
+
+        await syncUserSocketRooms(rel.caregiver_id);
+        await emitRelationshipAccessChange(
+          [rel.caregiver_id],
+          {
+            type: 'RELATIONSHIP_TERMINATED',
+            relationshipId,
+            circleId: rel.circle_id,
+            caregiverId: rel.caregiver_id,
+            reason: 'SAFETY_EXCEPTION',
+          },
+          rel.circle_id,
+        );
         return termRes.rows[0];
       } catch (err) {
         await client.query('ROLLBACK');
@@ -255,6 +294,19 @@ export class CaregiverRelationshipsService {
       await client.query('UPDATE patient_assignments SET is_active = FALSE WHERE relationship_id = $1', [relationshipId]);
 
       await client.query('COMMIT');
+
+      await syncUserSocketRooms(rel.caregiver_id);
+      await emitRelationshipAccessChange(
+        [rel.caregiver_id],
+        {
+          type: 'RELATIONSHIP_TERMINATED',
+          relationshipId,
+          circleId: rel.circle_id,
+          caregiverId: rel.caregiver_id,
+          reason,
+        },
+        rel.circle_id,
+      );
       return termRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -277,10 +329,11 @@ export class CaregiverRelationshipsService {
         `UPDATE caregiver_relationships
          SET status = 'TERMINATED', ended_at = NOW(), termination_reason = 'NOTICE_PERIOD_EXPIRED'
          WHERE status = 'NOTICE_PERIOD' AND notice_expires_at <= NOW()
-         RETURNING id`
+         RETURNING id, caregiver_id`
       );
 
       const expiredIds = expiredRes.rows.map((r: any) => r.id);
+      const expiredCaregiverIds = [...new Set(expiredRes.rows.map((r: any) => r.caregiver_id))];
 
       if (expiredIds.length > 0) {
         await client.query(
@@ -292,6 +345,19 @@ export class CaregiverRelationshipsService {
       }
 
       await client.query('COMMIT');
+
+      for (const caregiverId of expiredCaregiverIds) {
+        await syncUserSocketRooms(caregiverId);
+      }
+      await emitRelationshipAccessChange(
+        expiredCaregiverIds,
+        {
+          type: 'RELATIONSHIP_TERMINATED',
+          reason: 'NOTICE_PERIOD_EXPIRED',
+          expiredIds,
+        },
+      );
+
       return { transitionedCount: expiredIds.length, expiredIds };
     } catch (err) {
       await client.query('ROLLBACK');

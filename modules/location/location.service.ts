@@ -1,6 +1,8 @@
 import pool from '../../db/config';
 import { haversineMetres } from '../../shared/utils/helpers';
 import { AppError } from '../../shared/errors/AppError';
+import { computeLocationFreshness } from '../../shared/utils/locationFreshness';
+import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
 
 // ─── Ping Ingestion ───────────────────────────────────────────────────────────
 
@@ -27,12 +29,81 @@ export async function recordPing(patientId: string, data: {
 
 // ─── Trail & Current ──────────────────────────────────────────────────────────
 
-export async function getCurrentLocation(patientId: string) {
+export async function getCurrentLocation(patientId: string, isPatientSelf = false) {
   const result = await pool.query(
-    `SELECT * FROM location_pings WHERE patient_id = $1 ORDER BY recorded_at DESC LIMIT 1`,
+    `SELECT lp.*,
+            ps.safety_state, ps.location_state, ps.sos_active,
+            ps.battery_pct AS state_battery_pct, ps.network_status AS state_network_status,
+            sz.name AS zone_name,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
+            (
+              SELECT COUNT(*)::int
+              FROM safe_zone_monitors szm
+              JOIN safe_zones sz2 ON sz2.id = szm.safe_zone_id
+              JOIN care_circles c2 ON sz2.circle_id = c2.id
+              WHERE szm.patient_id = lp.patient_id
+                AND sz2.is_active = TRUE
+                AND c2.terminated_at IS NULL
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts sa
+              WHERE sa.patient_id = lp.patient_id AND sa.status <> 'RESOLVED'
+            ) AS open_alerts_count
+     FROM location_pings lp
+     LEFT JOIN patient_states ps ON ps.patient_id = lp.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = lp.patient_id
+     LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
+     WHERE lp.patient_id = $1
+     ORDER BY lp.recorded_at DESC
+     LIMIT 1`,
     [patientId],
   );
-  return result.rows[0] ?? null;
+  const row = result.rows[0];
+  if (!row) return null;
+
+  const sharingEnabled = row.location_sharing_enabled !== false;
+  const hideCoords = !sharingEnabled && !isPatientSelf;
+  const freshness = computeLocationFreshness(row.recorded_at, row.accuracy_m);
+  const monitoredZoneCount = Number(row.monitored_zone_count ?? 0);
+  const derived = deriveSafetyObservation({
+    locationSharingEnabled: sharingEnabled,
+    lastPingAt: row.recorded_at,
+    accuracyM: row.accuracy_m,
+    monitoredZoneCount,
+    rawSafetyState: row.safety_state,
+    locationState: row.location_state,
+    sosActive: row.sos_active,
+    openAlertsCount: row.open_alerts_count,
+    isPatientSelf,
+  });
+  const zoneName = !hideCoords && derived.has_active_safe_zone ? (row.zone_name ?? null) : null;
+
+  return {
+    ...row,
+    lat: hideCoords ? null : row.lat,
+    lng: hideCoords ? null : row.lng,
+    latitude: !hideCoords && row.lat != null ? Number(row.lat) : null,
+    longitude: !hideCoords && row.lng != null ? Number(row.lng) : null,
+    accuracy_meters: row.accuracy_m != null ? Number(row.accuracy_m) : null,
+    battery_pct: row.battery_pct ?? row.state_battery_pct ?? null,
+    network_status: row.network_status ?? row.state_network_status ?? null,
+    last_ping_at: hideCoords ? null : (row.recorded_at ?? null),
+    safety_state: derived.safety_state,
+    safety_verified: derived.safety_verified,
+    safety_observation_status: derived.safety_observation_status,
+    incident_status: derived.incident_status,
+    open_incidents_count: derived.open_incidents_count,
+    location_sharing_enabled: sharingEnabled,
+    location_access_allowed: derived.location_access_allowed,
+    freshness_tier: derived.freshness_tier,
+    location_freshness: derived.location_freshness,
+    is_low_confidence: freshness.is_low_confidence,
+    monitored_zone_count: monitoredZoneCount,
+    has_active_safe_zone: derived.has_active_safe_zone,
+    current_zone_name: derived.freshness_tier === 'CURRENT' && !freshness.is_low_confidence ? zoneName : null,
+    last_known_zone_name: zoneName,
+  };
 }
 
 export async function getLocationTrail(patientId: string, limit = 100, cursor?: string) {
@@ -48,97 +119,22 @@ export async function getLocationTrail(patientId: string, limit = 100, cursor?: 
   return { pings, has_more, next_cursor: has_more ? pings[pings.length - 1].recorded_at : null };
 }
 
-// ─── Geofence Zones ───────────────────────────────────────────────────────────
-
-export async function getZones(patientId: string) {
-  const result = await pool.query(
-    `SELECT * FROM geofence_zones WHERE patient_id = $1 AND is_active = TRUE ORDER BY created_at`,
-    [patientId],
-  );
-  return result.rows;
-}
-
-export async function createZone(creatorId: string, patientId: string, data: any) {
-  const result = await pool.query(
-    `INSERT INTO geofence_zones
-       (patient_id, created_by, label, zone_type, center_lat, center_lng, radius_m,
-        boundary_type, approach_threshold_pct, active_hours_start, active_hours_end)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-     RETURNING *`,
-    [
-      patientId, creatorId, data.label, data.zone_type ?? 'CUSTOM',
-      data.center_lat, data.center_lng, data.radius_m,
-      data.boundary_type ?? 'SOFT', data.approach_threshold_pct ?? 80,
-      data.active_hours_start ?? null, data.active_hours_end ?? null,
-    ],
-  );
-  return result.rows[0];
-}
-
-export async function updateZone(zoneId: string, userId: string, data: any) {
-  const fields: string[] = [];
-  const values: any[] = [];
-  let i = 1;
-
-  const allowed = ['label','zone_type','center_lat','center_lng','radius_m',
-                   'boundary_type','approach_threshold_pct','is_active','active_hours_start','active_hours_end'];
-  for (const key of allowed) {
-    if (data[key] !== undefined) { fields.push(`${key} = $${i++}`); values.push(data[key]); }
-  }
-  if (!fields.length) throw new AppError('VALIDATION_ERROR', 'No fields to update', 422);
-  values.push(zoneId);
-
-  const result = await pool.query(
-    `UPDATE geofence_zones SET ${fields.join(',')} WHERE id = $${i} RETURNING *`,
-    values,
-  );
-  if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Zone not found', 404);
-  return result.rows[0];
-}
-
-export async function deactivateZone(zoneId: string) {
-  const result = await pool.query(
-    `UPDATE geofence_zones SET is_active = FALSE WHERE id = $1 RETURNING id, patient_id`,
-    [zoneId],
-  );
-  if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Zone not found', 404);
-  return result.rows[0];
-}
-
-// ─── Geofence Alert ────────────────────────────────────────────────────────────
-
-export async function getAlerts(patientId: string, limit = 20, cursor?: string) {
-  let query = `SELECT * FROM geofence_alerts WHERE patient_id = $1`;
-  const params: any[] = [patientId];
-  if (cursor) { query += ` AND created_at < $2`; params.push(cursor); }
-  query += ` ORDER BY created_at DESC LIMIT $${params.length + 1}`;
-  params.push(limit + 1);
-
-  const result = await pool.query(query, params);
-  const has_more = result.rows.length > limit;
-  const alerts = has_more ? result.rows.slice(0, limit) : result.rows;
-  return { alerts, has_more, next_cursor: has_more ? alerts[alerts.length - 1].created_at : null };
-}
-
-export async function acknowledgeAlert(alertId: string, userId: string) {
-  const result = await pool.query(
-    `UPDATE geofence_alerts
-     SET acknowledged_by = $1, acknowledged_at = NOW()
-     WHERE id = $2 AND acknowledged_at IS NULL
-     RETURNING *`,
-    [userId, alertId],
-  );
-  if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Alert not found or already acknowledged', 404);
-  return result.rows[0];
-}
-
 // ─── Geofence Evaluation (called by Awareness Engine) ────────────────────────
 
 export async function evaluateGeofence(
   patientId: string,
   lat: number,
   lng: number,
-): Promise<{ state: string; breachedZones: any[]; approachingZones: any[]; activeZone?: any }> {
+  accuracyM?: number | null,
+): Promise<{
+  state: string;
+  breachedZones: any[];
+  approachingZones: any[];
+  activeZone?: any;
+  monitoredZoneCount: number;
+  confirmedInside: boolean;
+  boundaryUncertain: boolean;
+}> {
   // Query canonical Care Circle safe zones monitored for this patient
   const zones = await pool.query(
     `SELECT sz.id, sz.circle_id, sz.name AS label, sz.center_lat, sz.center_lng, sz.radius_meters AS radius_m,
@@ -150,19 +146,31 @@ export async function evaluateGeofence(
     [patientId],
   );
 
+  const accuracy = accuracyM != null && Number.isFinite(Number(accuracyM)) && Number(accuracyM) > 0
+    ? Number(accuracyM)
+    : 0;
+  const isLowConfidence = accuracy > 50;
+
   let insideAny = false;
   const breachedZones: any[] = [];
   const approachingZones: any[] = [];
   const insideZones: any[] = [];
+  const confirmedInsideZones: any[] = [];
 
   for (const zone of zones.rows) {
     const dist = haversineMetres(lat, lng, zone.center_lat, zone.center_lng);
-    const threshold = zone.radius_m * (zone.approach_threshold_pct / 100);
+    const radius = Number(zone.radius_m);
+    const threshold = radius * (zone.approach_threshold_pct / 100);
 
-    if (dist <= zone.radius_m) {
+    if (dist <= radius) {
       insideAny = true;
       insideZones.push({ ...zone, distance_m: dist });
-    } else if (dist <= zone.radius_m + (zone.radius_m - threshold)) {
+      // Containment is confirmed only when confidence is acceptable AND
+      // the full accuracy circle lies inside the Safe Zone boundary.
+      if (!isLowConfidence && dist + accuracy <= radius) {
+        confirmedInsideZones.push({ ...zone, distance_m: dist });
+      }
+    } else if (dist <= radius + (radius - threshold)) {
       approachingZones.push({ ...zone, distance_m: dist });
     } else {
       breachedZones.push({ ...zone, distance_m: dist });
@@ -173,14 +181,27 @@ export async function evaluateGeofence(
   if (!insideAny && breachedZones.length > 0) state = 'BREACH';
   else if (approachingZones.length > 0) state = 'APPROACHING';
 
+  const confirmedInside = confirmedInsideZones.length > 0;
+  const boundaryUncertain =
+    zones.rows.length > 0 &&
+    ((insideAny && !confirmedInside) || isLowConfidence);
+
   // Overlapping priority rule: smallest radius (most specific zone) takes precedence
   let activeZone: any = null;
-  if (insideAny && insideZones.length > 0) {
-    insideZones.sort((a, b) => Number(a.radius_m) - Number(b.radius_m));
-    activeZone = insideZones[0];
+  if (confirmedInside) {
+    confirmedInsideZones.sort((a, b) => Number(a.radius_m) - Number(b.radius_m));
+    activeZone = confirmedInsideZones[0];
   }
 
-  return { state, breachedZones, approachingZones, activeZone };
+  return {
+    state,
+    breachedZones,
+    approachingZones,
+    activeZone,
+    monitoredZoneCount: zones.rows.length,
+    confirmedInside,
+    boundaryUncertain,
+  };
 }
 
 export async function upsertUserLocation(userId: string, data: {
@@ -239,16 +260,21 @@ export async function getCareCircleMapLocations(patientId: string) {
     recorded_at: patientRow.recorded_at ?? null,
   } : null;
 
-  // 2. Caregivers
+  // 2. Caregivers — active assignments in a non-terminated Circle
   const caregiverRes = await pool.query(
-    `SELECT u.id, u.role, u.photo_url, u.name, 
+    `SELECT u.id, u.role, u.photo_url, u.name,
             ul.lat, ul.lng, ul.recorded_at
-     FROM patient_relationships pr
-     JOIN users u ON u.id = pr.related_user_id
+     FROM patient_assignments pa
+     JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+     JOIN care_circles c ON cr.circle_id = c.id
+     JOIN users u ON u.id = cr.caregiver_id
      LEFT JOIN user_locations ul ON ul.user_id = u.id
-     WHERE pr.patient_user_id = $1 
-       AND pr.status = 'CONFIRMED' 
-       AND u.role = 'CAREGIVER'`,
+     WHERE pa.patient_id = $1
+       AND pa.is_active = TRUE
+       AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+       AND c.terminated_at IS NULL
+     ORDER BY pa.assigned_at DESC NULLS LAST
+     LIMIT 1`,
     [patientId]
   );
   const caregiverRow = caregiverRes.rows[0];
@@ -262,16 +288,23 @@ export async function getCareCircleMapLocations(patientId: string) {
     recorded_at: caregiverRow.recorded_at ?? null,
   } : null;
 
-  // 3. Family members
+  // 3. Family members — Circle Owner and members of the Patient's Circles
   const familyRes = await pool.query(
-    `SELECT u.id, u.role, u.photo_url, u.name, 
+    `SELECT DISTINCT u.id, u.role, u.photo_url, u.name,
             ul.lat, ul.lng, ul.recorded_at
-     FROM patient_relationships pr
-     JOIN users u ON u.id = pr.related_user_id
+     FROM patient_circle_associations pca
+     JOIN care_circles c ON pca.circle_id = c.id AND c.terminated_at IS NULL
+     JOIN users u ON u.role = 'FAMILY'
+       AND (
+         u.id = c.owner_id
+         OR EXISTS (
+           SELECT 1 FROM care_circle_members m
+           WHERE m.circle_id = c.id AND m.user_id = u.id
+         )
+       )
      LEFT JOIN user_locations ul ON ul.user_id = u.id
-     WHERE pr.patient_user_id = $1 
-       AND pr.status = 'CONFIRMED' 
-       AND u.role = 'FAMILY'`,
+     WHERE pca.patient_id = $1
+     ORDER BY u.name`,
     [patientId]
   );
   const familyMembers = familyRes.rows.map(row => ({

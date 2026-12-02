@@ -24,7 +24,7 @@ router.get('/sessions/patient/:patientId',
 );
 
 router.get('/assessments/patient/:patientId',
-  requireRelationship('patientId', ['CAREGIVER','GUARDIAN','DOCTOR']),
+  requireRelationship('patientId', ['CAREGIVER', 'GUARDIAN']),
   asyncHandler(async (req: Request, res: Response) => {
     const data = await svc.getAssessments(req.params.patientId);
     ok(res, data);

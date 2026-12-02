@@ -61,7 +61,12 @@ class CareCirclesController {
         try {
             const userId = req.user.id;
             const circle = await care_circles_service_1.careCirclesService.getUserActiveCircle(userId);
-            res.json({ success: true, data: circle });
+            res.json({
+                success: true,
+                data: circle,
+                circle,
+                circles: circle ? [circle] : [],
+            });
         }
         catch (err) {
             next(err);
@@ -137,7 +142,29 @@ class CareCirclesController {
             const circleId = req.params.circleId;
             const actorId = req.user.id;
             const invitation = await invitations_service_1.invitationsService.generateInvitation(circleId, actorId);
-            res.status(201).json({ success: true, data: invitation });
+            res.status(201).json({ success: true, data: { invitation }, invitation });
+        }
+        catch (err) {
+            next(err);
+        }
+    }
+    async getActiveInvitation(req, res, next) {
+        try {
+            const circleId = req.params.circleId;
+            const actorId = req.user.id;
+            const invitation = await invitations_service_1.invitationsService.getActiveInvitation(circleId, actorId);
+            res.json({ success: true, data: { invitation }, invitation });
+        }
+        catch (err) {
+            next(err);
+        }
+    }
+    async revokeActiveInvitation(req, res, next) {
+        try {
+            const circleId = req.params.circleId;
+            const actorId = req.user.id;
+            const result = await invitations_service_1.invitationsService.revokeActiveInvitation(circleId, actorId);
+            res.json({ success: true, data: result });
         }
         catch (err) {
             next(err);
@@ -177,10 +204,10 @@ class CareCirclesController {
     }
     async reviewJoinRequest(req, res, next) {
         try {
-            const { requestId } = req.params;
+            const { circleId, requestId } = req.params;
             const reviewerId = req.user.id;
             const { decision } = req.body;
-            const result = await invitations_service_1.invitationsService.reviewJoinRequest(requestId, reviewerId, { decision });
+            const result = await invitations_service_1.invitationsService.reviewJoinRequest(requestId, reviewerId, { decision }, circleId);
             res.json({ success: true, data: result });
         }
         catch (err) {
@@ -191,8 +218,8 @@ class CareCirclesController {
         try {
             const { circleId, memberId } = req.params;
             const actorId = req.user.id;
-            const { permissionName } = req.body;
-            const granted = await permissions_service_1.permissionsService.grantPermission(circleId, actorId, memberId, permissionName);
+            const { permissionName, patientId } = req.body;
+            const granted = await permissions_service_1.permissionsService.grantPermission(circleId, actorId, memberId, permissionName, patientId);
             res.status(201).json({ success: true, data: granted });
         }
         catch (err) {
@@ -201,10 +228,37 @@ class CareCirclesController {
     }
     async revokePermission(req, res, next) {
         try {
-            const { circleId, memberId, permissionName } = req.params;
+            const { circleId, memberId } = req.params;
             const actorId = req.user.id;
-            const result = await permissions_service_1.permissionsService.revokePermission(circleId, actorId, memberId, permissionName);
+            const permissionName = (req.query.permissionName ||
+                req.body?.permissionName ||
+                req.params.permissionName);
+            const patientId = (req.query.patientId || req.body?.patientId);
+            const result = await permissions_service_1.permissionsService.revokePermission(circleId, actorId, memberId, permissionName, patientId);
             res.json({ success: true, data: result });
+        }
+        catch (err) {
+            next(err);
+        }
+    }
+    async setMemberPermissions(req, res, next) {
+        try {
+            const { circleId, memberId } = req.params;
+            const actorId = req.user.id;
+            const { permissions, routinePatientIds } = req.body;
+            const updated = await permissions_service_1.permissionsService.setMemberPermissions(circleId, actorId, memberId, permissions || [], routinePatientIds);
+            res.json({ success: true, data: updated });
+        }
+        catch (err) {
+            next(err);
+        }
+    }
+    async redeemInvitation(req, res, next) {
+        try {
+            const code = req.body?.code || req.params?.code;
+            const applicantId = req.user.id;
+            const joinRequest = await invitations_service_1.invitationsService.submitJoinRequest(code, applicantId);
+            res.status(201).json({ success: true, data: joinRequest });
         }
         catch (err) {
             next(err);
@@ -384,30 +438,8 @@ class CareCirclesController {
         try {
             const { circleId } = req.params;
             const { authoritativeSafetyService } = await Promise.resolve().then(() => __importStar(require('../alerts/authoritative-safety.service')));
-            const alerts = await authoritativeSafetyService.listCircleAlerts(circleId, req.query.status);
+            const alerts = await authoritativeSafetyService.listCircleAlerts(circleId, req.query.status, { id: req.user.id, role: req.user.role });
             res.json({ success: true, data: alerts });
-        }
-        catch (err) {
-            next(err);
-        }
-    }
-    async respondToAlert(req, res, next) {
-        try {
-            const { alertId } = req.params;
-            const { authoritativeSafetyService } = await Promise.resolve().then(() => __importStar(require('../alerts/authoritative-safety.service')));
-            const result = await authoritativeSafetyService.respondToAlert(alertId, req.user, req.body.notes);
-            res.json({ success: true, data: result });
-        }
-        catch (err) {
-            next(err);
-        }
-    }
-    async resolveAlert(req, res, next) {
-        try {
-            const { alertId } = req.params;
-            const { authoritativeSafetyService } = await Promise.resolve().then(() => __importStar(require('../alerts/authoritative-safety.service')));
-            const result = await authoritativeSafetyService.resolveAlert(alertId, req.user, req.body.notes);
-            res.json({ success: true, data: result });
         }
         catch (err) {
             next(err);

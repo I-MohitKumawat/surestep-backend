@@ -85,13 +85,21 @@ router.post('/caregiver/:caregiverId',
   }),
 );
 
-/** PATCH /caregiver/payments/:paymentId/complete — Mark payment completed (webhook use) */
+/** PATCH /caregiver/payments/:paymentId/complete — Disabled unless direct payment completion is explicitly enabled with owner check */
 router.patch('/caregiver/payments/:paymentId/complete',
+  requireRoles('FAMILY'),
   asyncHandler(async (req: Request, res: Response) => {
+    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
+      throw new AppError(
+        'FEATURE_DISABLED',
+        'Direct caregiver payment completion is disabled pending signed gateway webhook verification.',
+        503,
+      );
+    }
     const result = await pool.query(
       `UPDATE caregiver_payments SET status = 'COMPLETED', paid_at = NOW()
-       WHERE id = $1 RETURNING *`,
-      [req.params.paymentId],
+       WHERE id = $1 AND from_family_id = $2 RETURNING *`,
+      [req.params.paymentId, req.user!.id],
     );
     if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Payment not found', 404);
     ok(res, { payment: result.rows[0] });

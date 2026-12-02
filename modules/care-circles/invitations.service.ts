@@ -10,7 +10,28 @@
 import crypto from 'crypto';
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
-import { ReviewJoinRequestDTO } from './care-circles.types';
+import { syncUserSocketRooms } from '../../shared/realtime/socketRooms';
+import { ReviewJoinRequestDTO, SubmitJoinCapabilitiesDTO } from './care-circles.types';
+
+function resolveJoinCapabilityChoices(
+  applicantRole: string,
+  capabilities?: SubmitJoinCapabilitiesDTO,
+): { manageOwnRoutines: boolean | null; findCaregivers: boolean | null } {
+  if (applicantRole !== 'PATIENT') {
+    return { manageOwnRoutines: null, findCaregivers: null };
+  }
+
+  const manage = capabilities?.manageOwnRoutines ?? capabilities?.can_manage_own_routines;
+  const find = capabilities?.findCaregivers ?? capabilities?.can_find_caregivers;
+  if (typeof manage !== 'boolean' || typeof find !== 'boolean') {
+    throw new AppError(
+      'CAPABILITY_CHOICES_REQUIRED',
+      'Patients must explicitly choose both routine management and caregiver discovery preferences before joining a Care Circle',
+      400,
+    );
+  }
+  return { manageOwnRoutines: manage, findCaregivers: find };
+}
 
 export class InvitationsService {
   /**
@@ -189,13 +210,22 @@ export class InvitationsService {
    *   - Applicant must not already belong to an active Circle.
    *   - Duplicate pending requests rejected by idx_uq_pending_circle_join_request.
    */
-  async submitJoinRequest(code: string, applicantUserId: string) {
+  async submitJoinRequest(
+    code: string,
+    applicantUserId: string,
+    capabilities?: SubmitJoinCapabilitiesDTO,
+  ) {
     // 1. Verify applicant
     const userRes = await pool.query('SELECT id, role, is_active FROM users WHERE id = $1', [applicantUserId]);
     const user = userRes.rows[0];
     if (!user || !user.is_active) {
       throw new AppError('USER_NOT_FOUND', 'Active user not found', 404);
     }
+
+    const { manageOwnRoutines, findCaregivers } = resolveJoinCapabilityChoices(
+      user.role,
+      capabilities,
+    );
 
     // 2. Validate invitation
     const invitation = await this.getInvitationByCode(code);
@@ -248,10 +278,19 @@ export class InvitationsService {
       }
 
       const requestRes = await client.query(
-        `INSERT INTO circle_join_requests (circle_id, user_id, invitation_id, status)
-         VALUES ($1, $2, $3, 'PENDING')
+        `INSERT INTO circle_join_requests (
+           circle_id, user_id, invitation_id, status,
+           requested_manage_own_routines, requested_find_caregivers
+         )
+         VALUES ($1, $2, $3, 'PENDING', $4, $5)
          RETURNING *`,
-        [invitation.circleId, applicantUserId, invitation.id]
+        [
+          invitation.circleId,
+          applicantUserId,
+          invitation.id,
+          manageOwnRoutines,
+          findCaregivers,
+        ]
       );
 
       await client.query('COMMIT');
@@ -282,6 +321,7 @@ export class InvitationsService {
 
     const res = await pool.query(
       `SELECT jr.id, jr.circle_id, jr.user_id, jr.invitation_id, jr.status, jr.created_at,
+              jr.requested_manage_own_routines, jr.requested_find_caregivers,
               u.name, u.email, u.phone, u.role as applicant_role, u.photo_url
        FROM circle_join_requests jr
        JOIN users u ON jr.user_id = u.id
@@ -299,15 +339,40 @@ export class InvitationsService {
     }));
   }
 
+  async listMyPendingJoinRequests(userId: string) {
+    const res = await pool.query(
+      `SELECT jr.id, jr.circle_id, jr.status, jr.created_at,
+              jr.requested_manage_own_routines, jr.requested_find_caregivers,
+              c.name AS circle_name, u.name AS owner_name
+       FROM circle_join_requests jr
+       JOIN care_circles c ON jr.circle_id = c.id
+       JOIN users u ON c.owner_id = u.id
+       WHERE jr.user_id = $1
+         AND jr.status = 'PENDING'
+         AND c.terminated_at IS NULL
+       ORDER BY jr.created_at DESC`,
+      [userId],
+    );
+    return res.rows;
+  }
+
   /**
    * Review a pending join request (ACCEPTED or REJECTED).
    * Actor must be Circle Owner or hold 'Manage Member Permissions'.
-   * If ACCEPTED:
-   *   - Patient applicant -> creates patient_circle_associations row + care_circle_members row.
-   *   - Caregiver applicant -> creates care_circle_members row with role 'CAREGIVER'.
-   *   - Family applicant -> creates care_circle_members row with role 'MEMBER'.
+   *
+   * Acceptance creates Circle membership only (plus the Patient-Circle association for a
+   * Patient applicant). It must not create caregiver relationships, Patient assignments,
+   * or any other Patient-specific access (03-CARE-CIRCLE.md §4, §6, §7).
+   *
+   * When `expectedCircleId` is provided (the route Circle), a request from another Circle is
+   * treated as not found so a delegate cannot review outside their Circle.
    */
-  async reviewJoinRequest(requestId: string, reviewerId: string, dto: ReviewJoinRequestDTO) {
+  async reviewJoinRequest(
+    requestId: string,
+    reviewerId: string,
+    dto: ReviewJoinRequestDTO,
+    expectedCircleId?: string
+  ) {
     const { decision } = dto;
     if (decision !== 'ACCEPTED' && decision !== 'REJECTED') {
       throw new AppError('INVALID_DECISION', 'Decision must be ACCEPTED or REJECTED', 400);
@@ -323,7 +388,11 @@ export class InvitationsService {
       [requestId]
     );
     const joinReq = reqRes.rows[0];
-    if (!joinReq || joinReq.terminated_at) {
+    if (
+      !joinReq ||
+      joinReq.terminated_at ||
+      (expectedCircleId !== undefined && joinReq.circle_id !== expectedCircleId)
+    ) {
       throw new AppError('REQUEST_NOT_FOUND', 'Join request not found or circle terminated', 404);
     }
 
@@ -342,10 +411,13 @@ export class InvitationsService {
         const rejectedRes = await client.query(
           `UPDATE circle_join_requests
            SET status = 'REJECTED', reviewed_by = $1, reviewed_at = NOW()
-           WHERE id = $2
+           WHERE id = $2 AND status = 'PENDING'
            RETURNING *`,
           [reviewerId, requestId]
         );
+        if (rejectedRes.rowCount === 0) {
+          throw new AppError('REQUEST_ALREADY_REVIEWED', 'Join request is no longer pending', 400);
+        }
         await client.query('COMMIT');
         await this.notifyJoinRequestReviewed(joinReq.user_id, joinReq.circle_id, 'REJECTED');
         return { request: rejectedRes.rows[0], membership: null, association: null };
@@ -369,15 +441,11 @@ export class InvitationsService {
         );
       }
 
-      const acceptedRes = await client.query(
-        `UPDATE circle_join_requests
-         SET status = 'ACCEPTED', reviewed_by = $1, reviewed_at = NOW()
-         WHERE id = $2
-         RETURNING *`,
-        [reviewerId, requestId]
-      );
-
+      // Patient consent is captured by the pending request; acceptance atomically records the
+      // association, membership, and patient-consented retained capabilities without
+      // overwriting onboarding provenance or granting third-party care access.
       let association = null;
+      let appliedCapabilities: any = null;
       if (joinReq.applicant_role === 'PATIENT') {
         const assocRes = await client.query(
           `INSERT INTO patient_circle_associations (circle_id, patient_id, associated_by)
@@ -388,58 +456,87 @@ export class InvitationsService {
         );
         association = assocRes.rows[0];
 
-        // Automatically assign existing active caregivers to this new patient
-        const activeCaregivers = await client.query(
-          `SELECT id FROM caregiver_relationships WHERE circle_id = $1 AND status = 'ACTIVE'`,
-          [joinReq.circle_id]
+        const profRes = await client.query(
+          `SELECT onboarding_source, can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+           FROM patient_profiles
+           WHERE user_id = $1
+           FOR UPDATE`,
+          [joinReq.user_id],
         );
-        for (const cg of activeCaregivers.rows) {
-          await client.query(
-            `INSERT INTO patient_assignments (relationship_id, patient_id, assigned_by, is_active)
-             VALUES ($1, $2, $3, TRUE)
-             ON CONFLICT (relationship_id, patient_id) DO UPDATE SET is_active = TRUE`,
-            [cg.id, joinReq.user_id, reviewerId]
-          );
-        }
+        const existingProf = profRes.rows[0];
+        const provenance = existingProf?.onboarding_source || 'SELF';
+        const fallbackCap = provenance !== 'FAMILY';
+        const nextManageRoutines =
+          typeof joinReq.requested_manage_own_routines === 'boolean'
+            ? joinReq.requested_manage_own_routines
+            : (existingProf?.can_manage_own_routines ?? fallbackCap);
+        const nextFindCaregivers =
+          typeof joinReq.requested_find_caregivers === 'boolean'
+            ? joinReq.requested_find_caregivers
+            : (existingProf?.can_find_caregivers ?? fallbackCap);
+        const nextLocationSharing = existingProf?.location_sharing_enabled ?? true;
+
+        await client.query(
+          `INSERT INTO patient_profiles (
+             user_id, onboarding_source, care_mode,
+             can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+           )
+           VALUES ($1, $2, 'ASSISTED', $3, $4, $5)
+           ON CONFLICT (user_id) DO UPDATE SET
+             care_mode = 'ASSISTED',
+             can_manage_own_routines = EXCLUDED.can_manage_own_routines,
+             can_find_caregivers = EXCLUDED.can_find_caregivers,
+             updated_at = NOW()`,
+          [
+            joinReq.user_id,
+            provenance,
+            nextManageRoutines,
+            nextFindCaregivers,
+            nextLocationSharing,
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO patient_capability_audit_logs (
+             patient_id, changed_by, source, circle_id,
+             care_mode, can_manage_own_routines, can_find_caregivers, location_sharing_enabled
+           )
+           VALUES ($1, $2, 'CIRCLE_JOIN_APPROVAL', $3, 'ASSISTED', $4, $5, $6)`,
+          [
+            joinReq.user_id,
+            joinReq.user_id,
+            joinReq.circle_id,
+            nextManageRoutines,
+            nextFindCaregivers,
+            nextLocationSharing,
+          ],
+        );
+
+        appliedCapabilities = {
+          careMode: 'ASSISTED',
+          canManageOwnRoutines: nextManageRoutines,
+          canFindCaregivers: nextFindCaregivers,
+          locationSharingEnabled: nextLocationSharing,
+        };
       }
 
-      if (joinReq.applicant_role === 'CAREGIVER') {
-        const existingRel = await client.query(
-          `SELECT id, status FROM caregiver_relationships WHERE circle_id = $1 AND caregiver_id = $2 AND status != 'TERMINATED'`,
-          [joinReq.circle_id, joinReq.user_id]
-        );
-        let relationshipId = existingRel.rows[0]?.id;
-        if (!relationshipId) {
-          const newRel = await client.query(
-            `INSERT INTO caregiver_relationships (circle_id, caregiver_id, status)
-             VALUES ($1, $2, 'ACTIVE')
-             RETURNING id`,
-            [joinReq.circle_id, joinReq.user_id]
-          );
-          relationshipId = newRel.rows[0].id;
-        } else {
-          await client.query(
-            `UPDATE caregiver_relationships SET status = 'ACTIVE' WHERE id = $1`,
-            [relationshipId]
-          );
-        }
-
-        // Automatically assign caregiver to all existing patients in this circle
-        const existingPatients = await client.query(
-          `SELECT patient_id FROM patient_circle_associations WHERE circle_id = $1`,
-          [joinReq.circle_id]
-        );
-        for (const pt of existingPatients.rows) {
-          await client.query(
-            `INSERT INTO patient_assignments (relationship_id, patient_id, assigned_by, is_active)
-             VALUES ($1, $2, $3, TRUE)
-             ON CONFLICT (relationship_id, patient_id) DO UPDATE SET is_active = TRUE`,
-            [relationshipId, pt.patient_id, reviewerId]
-          );
-        }
+      const acceptedRes = await client.query(
+        `UPDATE circle_join_requests
+         SET status = 'ACCEPTED', reviewed_by = $1, reviewed_at = NOW()
+         WHERE id = $2 AND status = 'PENDING'
+         RETURNING *`,
+        [reviewerId, requestId]
+      );
+      if (acceptedRes.rowCount === 0) {
+        throw new AppError('REQUEST_ALREADY_REVIEWED', 'Join request is no longer pending', 400);
       }
 
-      const roleInCircle = joinReq.applicant_role === 'CAREGIVER' ? 'CAREGIVER' : 'MEMBER';
+      // Circle membership only. Caregiver relationships and Patient assignments are
+      // separate workflows and must never be created by join acceptance.
+      const roleInCircle =
+        joinReq.applicant_role === 'CAREGIVER'
+          ? 'CAREGIVER'
+          : 'MEMBER';
       await client.query(
         `INSERT INTO care_circle_members (circle_id, user_id, role_in_circle)
          VALUES ($1, $2, $3)
@@ -453,8 +550,22 @@ export class InvitationsService {
       );
 
       await client.query('COMMIT');
+
+      // Membership changes take effect on already-open sockets.
+      await syncUserSocketRooms(joinReq.user_id);
+      if (appliedCapabilities) {
+        try {
+          const { io } = await import('../../server');
+          io.to(`user:${joinReq.user_id}`).emit('patient:capabilities_updated', appliedCapabilities);
+        } catch (_) {}
+      }
       await this.notifyJoinRequestReviewed(joinReq.user_id, joinReq.circle_id, 'ACCEPTED');
-      return { request: acceptedRes.rows[0], membership: memRes.rows[0], association };
+      return {
+        request: acceptedRes.rows[0],
+        membership: memRes.rows[0],
+        association,
+        capabilities: appliedCapabilities,
+      };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;

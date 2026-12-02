@@ -4,6 +4,7 @@ import { ProvisionSchema, RegisterDeviceSchema } from './auth.validators';
 import { provisionUser, registerDevice, getUserDevices } from './auth.service';
 import { ok, created } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
+import { isDevAuthBypassAllowed } from '../../shared/utils/devAuth';
 import pool from '../../db/config';
 
 /**
@@ -23,8 +24,9 @@ export async function provision(req: Request, res: Response): Promise<void> {
   let firebaseUid: string;
   let firebaseEmail: string | undefined;
   let firebasePhone: string | undefined;
+  const isDevMockToken = idToken.startsWith('mock-dev-') && isDevAuthBypassAllowed();
   try {
-    if (idToken.startsWith('mock-dev-')) {
+    if (isDevMockToken) {
       firebaseUid = idToken.replace('-token', '-uid');
       firebaseEmail = `${firebaseUid}@surestep.app`;
     } else {
@@ -37,12 +39,18 @@ export async function provision(req: Request, res: Response): Promise<void> {
     throw new AppError('UNAUTHORIZED', 'Invalid or expired Firebase token', 401);
   }
 
+  if (!isDevMockToken && firebasePhone && body.phone && body.phone !== firebasePhone) {
+    throw new AppError('FORBIDDEN', 'Phone number does not match verified Firebase credentials', 403);
+  }
+
+  const verifiedPhone = firebasePhone ?? (isDevMockToken ? body.phone : undefined);
+
   const user = await provisionUser({
     firebaseUid,
     email: firebaseEmail,
     name: body.name,
     role: body.role,
-    phone: body.phone || firebasePhone,
+    phone: verifiedPhone,
     preferred_language: body.preferred_language,
   });
 

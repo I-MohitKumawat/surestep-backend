@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   pgTable,
   uuid,
@@ -11,7 +12,14 @@ import {
   timestamp,
   jsonb,
   doublePrecision,
+  customType,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 // ─── Users ───────────────────────────────────────────────────────────────────
 export const users = pgTable('users', {
@@ -55,12 +63,27 @@ export const patientProfiles = pgTable('patient_profiles', {
   emergencyContactPhone: varchar('emergency_contact_phone', { length: 20 }),
   diagnosis: varchar('diagnosis', { length: 100 }),
   diagnosisDate: date('diagnosis_date'),
+  takesMedication: boolean('takes_medication'),
   medications: jsonb('medications').notNull().default([]),
   knownTriggers: text('known_triggers').array().notNull().default([]),
   comfortItems: text('comfort_items').array().notNull().default([]),
   favouriteSongs: jsonb('favourite_songs').notNull().default([]),
   cognitiveBaselineDate: date('cognitive_baseline_date'),
   nimhansPatientId: varchar('nimhans_patient_id', { length: 50 }),
+  severityLevel: varchar('severity_level', { length: 30 }),
+  emergencyContactRelation: varchar('emergency_contact_relation', { length: 50 }),
+  livingArrangement: varchar('living_arrangement', { length: 50 }),
+  careNeeds: text('care_needs').array().notNull().default([]),
+  safetyConcerns: text('safety_concerns').array().notNull().default([]),
+  communicationPreferences: text('communication_preferences').array().notNull().default([]),
+  otherConditions: text('other_conditions').array().notNull().default([]),
+  onboardingSource: varchar('onboarding_source', { length: 30 }).notNull().default('SELF'),
+  careMode: varchar('care_mode', { length: 20 }).notNull().default('SELF'),
+  canManageOwnRoutines: boolean('can_manage_own_routines').notNull().default(true),
+  canFindCaregivers: boolean('can_find_caregivers').notNull().default(true),
+  locationSharingEnabled: boolean('location_sharing_enabled').notNull().default(true),
+  emergencyContactUserId: uuid('emergency_contact_user_id').references(() => users.id, { onDelete: 'set null' }),
+  emergencyContactStatus: varchar('emergency_contact_status', { length: 30 }).notNull().default('UNLINKED'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -99,23 +122,15 @@ export const familyProfiles = pgTable('family_profiles', {
   notificationDigestEnabled: boolean('notification_digest_enabled').notNull().default(true),
   digestFrequency: varchar('digest_frequency', { length: 20 }).notNull().default('DAILY'),
   whatsappNumber: varchar('whatsapp_number', { length: 20 }),
+  relationLabel: varchar('relation_label', { length: 50 }),
+  avatarUrl: text('avatar_url'),
+  notifyOnBreach: boolean('notify_on_breach').notNull().default(true),
+  notifyOnMissedCritical: boolean('notify_on_missed_critical').notNull().default(true),
+  notifyOnSos: boolean('notify_on_sos').notNull().default(true),
+  notifyOnDailyDigest: boolean('notify_on_daily_digest').notNull().default(true),
+  proximity: varchar('proximity', { length: 50 }),
+  involvementInterests: text('involvement_interests').array().notNull().default([]),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
-
-// ─── Patient Relationships ───────────────────────────────────────────────────
-export const patientRelationships = pgTable('patient_relationships', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  patientUserId: uuid('patient_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  relatedUserId: uuid('related_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  relationshipType: varchar('relationship_type', { length: 30 }).notNull(),
-  status: varchar('status', { length: 20 }).notNull().default('PENDING'),
-  invitedBy: uuid('invited_by').references(() => users.id),
-  inviteToken: varchar('invite_token', { length: 64 }).unique(),
-  inviteExpiresAt: timestamp('invite_expires_at', { withTimezone: true }),
-  confirmedAt: timestamp('confirmed_at', { withTimezone: true }),
-  endedAt: timestamp('ended_at', { withTimezone: true }),
-  notes: text('notes'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
 // ─── Care Requests ───────────────────────────────────────────────────────────
@@ -137,26 +152,34 @@ export const careRequests = pgTable('care_requests', {
   declineReason: varchar('decline_reason', { length: 50 }),
   withdrawReason: varchar('withdraw_reason', { length: 50 }),
   responseNotes: varchar('response_notes', { length: 500 }),
-  resultingRelationshipId: uuid('resulting_relationship_id').references(() => patientRelationships.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   respondedAt: timestamp('responded_at', { withTimezone: true }),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull().default(sql`NOW() + INTERVAL '72 hours'`),
 });
 
 // ─── Notification Logs ───────────────────────────────────────────────────────
 export const notificationLogs = pgTable('notification_logs', {
   id: uuid('id').defaultRandom().primaryKey(),
-  userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  alertId: uuid('alert_id'),
+  channel: varchar('channel', { length: 20 }).notNull(),
   recipientRole: varchar('recipient_role', { length: 20 }),
   patientId: uuid('patient_id').references(() => users.id, { onDelete: 'set null' }),
   notificationType: varchar('notification_type', { length: 50 }),
   priority: varchar('priority', { length: 20 }).default('MEDIUM'),
   actionLink: text('action_link'),
-  title: varchar('title', { length: 200 }).notNull(),
-  message: text('message').notNull(),
-  read: boolean('read').notNull().default(false),
+  title: varchar('title', { length: 200 }),
+  body: text('body'),
+  delivered: boolean('delivered').notNull().default(false),
+  opened: boolean('opened').notNull().default(false),
+  deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+  openedAt: timestamp('opened_at', { withTimezone: true }),
+  errorMessage: text('error_message'),
+  isRead: boolean('is_read').notNull().default(false),
   readAt: timestamp('read_at', { withTimezone: true }),
+  payload: jsonb('payload').notNull().default({}),
+  isTest: boolean('is_test').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -182,6 +205,7 @@ export const circlePermissions = pgTable('circle_permissions', {
   id: uuid('id').defaultRandom().primaryKey(),
   memberId: uuid('member_id').notNull().references(() => careCircleMembers.id, { onDelete: 'cascade' }),
   permissionName: varchar('permission_name', { length: 64 }).notNull(),
+  patientId: uuid('patient_id').references(() => users.id, { onDelete: 'cascade' }),
   grantedBy: uuid('granted_by').notNull().references(() => users.id, { onDelete: 'restrict' }),
   grantedAt: timestamp('granted_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -211,8 +235,23 @@ export const circleJoinRequests = pgTable('circle_join_requests', {
   userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
   invitationId: uuid('invitation_id').notNull().references(() => circleInvitations.id, { onDelete: 'restrict' }),
   status: varchar('status', { length: 20 }).notNull().default('PENDING'),
+  requestedManageOwnRoutines: boolean('requested_manage_own_routines'),
+  requestedFindCaregivers: boolean('requested_find_caregivers'),
   reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'restrict' }),
   reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const patientCapabilityAuditLogs = pgTable('patient_capability_audit_logs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  changedBy: uuid('changed_by').references(() => users.id, { onDelete: 'set null' }),
+  source: varchar('source', { length: 50 }).notNull(),
+  circleId: uuid('circle_id').references(() => careCircles.id, { onDelete: 'set null' }),
+  careMode: varchar('care_mode', { length: 20 }).notNull(),
+  canManageOwnRoutines: boolean('can_manage_own_routines').notNull(),
+  canFindCaregivers: boolean('can_find_caregivers').notNull(),
+  locationSharingEnabled: boolean('location_sharing_enabled').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -270,6 +309,8 @@ export const routineDefinitions = pgTable('routine_definitions', {
   title: varchar('title', { length: 150 }).notNull(),
   category: varchar('category', { length: 30 }).notNull(),
   description: text('description'),
+  instructions: jsonb('instructions'),
+  notes: text('notes'),
   schedulePattern: jsonb('schedule_pattern').notNull().default({}),
   isActive: boolean('is_active').notNull().default(true),
   createdBy: uuid('created_by').notNull().references(() => users.id, { onDelete: 'restrict' }),
@@ -365,20 +406,49 @@ export const memories = pgTable('memories', {
   title: varchar('title', { length: 150 }).notNull(),
   mediaType: varchar('media_type', { length: 20 }).notNull(),
   mediaKey: text('media_key'),
+  mediaAssetId: uuid('media_asset_id').references(() => patientMediaAssets.id, { onDelete: 'set null' }),
   caption: text('caption'),
   associatedPersonId: uuid('associated_person_id').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const memoryViewMarkers = pgTable('memory_view_markers', {
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  lastViewedAt: timestamp('last_viewed_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const activityAttempts = pgTable('activity_attempts', {
   id: uuid('id').defaultRandom().primaryKey(),
   patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
-  activityType: varchar('activity_type', { length: 30 }).notNull(),
+  activityType: varchar('activity_type', { length: 48 }).notNull(),
+  activityId: varchar('activity_id', { length: 64 }),
+  variant: varchar('variant', { length: 64 }),
+  clientSessionId: varchar('client_session_id', { length: 128 }),
   durationSeconds: integer('duration_seconds').notNull().default(0),
   completed: boolean('completed').notNull().default(false),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  recordedBy: uuid('recorded_by').references(() => users.id, { onDelete: 'set null' }),
   metrics: jsonb('metrics').notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ─── Private Patient Media Assets (Migration 028) ─────────────────────────────
+export const patientMediaAssets = pgTable('patient_media_assets', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  uploadedBy: uuid('uploaded_by').notNull().references(() => users.id),
+  scope: varchar('scope', { length: 48 }).notNull().default('ROUTINE_INSTRUCTION'),
+  storageBackend: varchar('storage_backend', { length: 16 }).notNull(),
+  storageKey: text('storage_key').notNull(),
+  mimeType: varchar('mime_type', { length: 64 }).notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  contentBytes: bytea('content_bytes'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
 });
 
 // ─── Subsystem Inferred Types ─────────────────────────────────────────────────
@@ -411,6 +481,9 @@ export type NewMemory = typeof memories.$inferInsert;
 
 export type ActivityAttempt = typeof activityAttempts.$inferSelect;
 export type NewActivityAttempt = typeof activityAttempts.$inferInsert;
+
+export type PatientMediaAsset = typeof patientMediaAssets.$inferSelect;
+export type NewPatientMediaAsset = typeof patientMediaAssets.$inferInsert;
 
 
 

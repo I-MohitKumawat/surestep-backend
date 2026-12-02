@@ -2,6 +2,8 @@ import pool from '../../db/config';
 import { evaluateGeofence } from '../location/location.service';
 import { AppError } from '../../shared/errors/AppError';
 import { sendToCareCircle } from '../notifications/fcm.service';
+import { computeLocationFreshness } from '../../shared/utils/locationFreshness';
+import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
 
 // ─── Safety state human-readable labels (for FCM push bodies) ────────────────
 
@@ -34,14 +36,39 @@ export async function evaluateAwareness(
   accuracy_m?: number,
   battery_pct?: number,
   network_status?: string,
+  recorded_at?: string,
 ): Promise<void> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return;
+  }
+
+  // Respect current patient location sharing consent before mutating state or emitting coordinates
+  const consentRes = await pool.query(
+    `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+    [patientId],
+  );
+  if (consentRes.rows[0]?.location_sharing_enabled === false) {
+    return;
+  }
+
+  const observationDate = recorded_at ? new Date(recorded_at) : new Date();
+  const obsMs = Number.isNaN(observationDate.getTime()) ? Date.now() : observationDate.getTime();
+  const obsIso = new Date(obsMs).toISOString();
+  const obsFreshness = computeLocationFreshness(obsIso, accuracy_m);
+
   // ─── GPS Confidence Filter (TDD §1.2) ──────────────────────────────────────
-  // Low Confidence (>= 50m accuracy) pings are recorded but must not trigger alerts
-  const isLowConfidence = accuracy_m !== undefined && accuracy_m >= 50;
+  // Low Confidence (> 50m accuracy) pings are recorded but must not trigger alerts or confirm Safe Zone entry
+  const isLowConfidence = accuracy_m !== undefined && accuracy_m > 50;
 
   // ─── 1. Location State ────────────────────────────────────────────────────
-  const { state: safetyEval, breachedZones, approachingZones, activeZone } =
-    await evaluateGeofence(patientId, lat, lng);
+  const {
+    state: safetyEval,
+    approachingZones,
+    activeZone,
+    monitoredZoneCount,
+    confirmedInside,
+    boundaryUncertain,
+  } = await evaluateGeofence(patientId, lat, lng, accuracy_m);
 
   const recentPings = await pool.query(
     `SELECT speed_kmh, recorded_at FROM location_pings
@@ -58,6 +85,16 @@ export async function evaluateAwareness(
     [patientId],
   );
   const prev = current.rows[0];
+  const prevPingMs = prev?.last_ping_at ? new Date(prev.last_ping_at).getTime() : NaN;
+  if (Number.isFinite(prevPingMs) && obsMs < prevPingMs) {
+    return;
+  }
+
+  const openAlertsRes = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM safety_alerts WHERE patient_id = $1 AND status <> 'RESOLVED'`,
+    [patientId],
+  );
+  const openAlertsCount = openAlertsRes.rows[0]?.count ?? 0;
 
   let location_state: string;
   let stationary_since = prev?.stationary_since ?? null;
@@ -65,10 +102,14 @@ export async function evaluateAwareness(
   // Convert speed_kmh to m/s for comparison
   const speedMs = avgSpeed / 3.6;
 
-  if (speedMs > 0.5) {
+  if (obsFreshness.freshness_tier === 'UNAVAILABLE') {
+    location_state = 'NO_SIGNAL';
+  } else if (obsFreshness.freshness_tier !== 'CURRENT' || isLowConfidence) {
+    location_state = 'STATIONARY_UNKNOWN';
+  } else if (speedMs > 0.5) {
     location_state = 'MOVING';
     stationary_since = null;
-  } else if (safetyEval !== 'BREACH') {
+  } else if (confirmedInside && activeZone !== null && !isLowConfidence) {
     location_state = 'STATIONARY_KNOWN';
     stationary_since = stationary_since ?? new Date().toISOString();
   } else {
@@ -77,10 +118,23 @@ export async function evaluateAwareness(
   }
 
   // ─── 2. Safety State ─────────────────────────────────────────────────────
-  let safety_state = safetyEval;
+  let safety_state: string;
+  if (prev?.sos_active) {
+    safety_state = 'CRITICAL';
+  } else if (obsFreshness.freshness_tier !== 'CURRENT' || isLowConfidence || monitoredZoneCount === 0) {
+    // Stale, inaccurate, or unmonitored pings must never promote BREACH/CRITICAL to SAFE
+    safety_state =
+      prev?.safety_state === 'CRITICAL' || prev?.safety_state === 'BREACH'
+        ? prev.safety_state
+        : 'SAFE';
+  } else {
+    safety_state = safetyEval;
+  }
 
   // Escalate to CRITICAL if breach + stationary unknown for > 10 min with no engagement
   if (
+    obsFreshness.freshness_tier === 'CURRENT' &&
+    !isLowConfidence &&
     safetyEval === 'BREACH' &&
     location_state === 'STATIONARY_UNKNOWN' &&
     prev?.engagement_state === 'NO_INTERACTION'
@@ -94,35 +148,33 @@ export async function evaluateAwareness(
   }
 
   // ─── 3. Routine State ─────────────────────────────────────────────────────
-  const today = new Date().toISOString().split('T')[0];
-  const now = new Date();
+  // Canonical routine occurrences are the only routine-tracking source.
+  // Materialize today's horizon and advance Scheduled/Ongoing/Overdue before
+  // deriving the state summary.
+  try {
+    const { authoritativeRoutinesService } = await import('../routines/authoritative-routines.service');
+    await authoritativeRoutinesService.materializePatient(patientId);
+    await authoritativeRoutinesService.sweepOccurrenceStates(patientId);
+  } catch (err) {
+    console.warn('[awareness] routine materialization failed:', err);
+  }
 
-  const tasks = await pool.query(
-    `SELECT status, is_critical, scheduled_time FROM tasks
-     WHERE patient_id = $1 AND scheduled_date = $2 AND deleted_at IS NULL`,
-    [patientId, today],
+  const occurrences = await pool.query(
+    `SELECT status, category, scheduled_time FROM routine_occurrences
+     WHERE patient_id = $1 AND scheduled_date = CURRENT_DATE`,
+    [patientId],
   );
 
   let routine_state = 'ON_TRACK';
-  if (tasks.rows.length > 0 && tasks.rows.every((t: any) => t.status === 'DONE')) {
+  if (occurrences.rows.length > 0 && occurrences.rows.every((o: any) => o.status === 'COMPLETED')) {
     routine_state = 'ALL_DONE';
   } else {
-    const missedCritical = tasks.rows.some((t: any) => {
-      if (t.status !== 'PENDING') return false;
-      const [h, m] = t.scheduled_time.split(':').map(Number);
-      const scheduled = new Date(today);
-      scheduled.setHours(h!, m!, 0, 0);
-      const overdueMs = now.getTime() - scheduled.getTime();
-      return t.is_critical && overdueMs > 15 * 60 * 1000;
-    });
-
-    const anyBehind = tasks.rows.some((t: any) => {
-      if (t.status !== 'PENDING') return false;
-      const [h, m] = t.scheduled_time.split(':').map(Number);
-      const scheduled = new Date(today);
-      scheduled.setHours(h!, m!, 0, 0);
-      return now > scheduled;
-    });
+    const missedCritical = occurrences.rows.some(
+      (o: any) => o.status === 'OVERDUE' && o.category === 'MEDICATION',
+    );
+    const anyBehind = occurrences.rows.some(
+      (o: any) => o.status === 'ONGOING' || o.status === 'OVERDUE',
+    );
 
     if (missedCritical) routine_state = 'MISSED_CRITICAL';
     else if (anyBehind) routine_state = 'BEHIND';
@@ -131,8 +183,8 @@ export async function evaluateAwareness(
   // ─── 4. Engagement State ──────────────────────────────────────────────────
   const engagement_state = prev?.engagement_state ?? 'NO_INTERACTION';
 
-  const last_known_zone_id = activeZone ? activeZone.id : null;
-  const current_zone_name = activeZone ? activeZone.label : null;
+  const last_known_zone_id = !isLowConfidence && activeZone ? activeZone.id : null;
+  const current_zone_name = !isLowConfidence && activeZone ? activeZone.label : null;
 
   // ─── 5. Upsert patient_states ─────────────────────────────────────────────
   await pool.query(
@@ -140,7 +192,7 @@ export async function evaluateAwareness(
        (patient_id, location_state, safety_state, routine_state, engagement_state,
         last_known_lat, last_known_lng, last_known_zone_id, last_ping_at, stationary_since,
         battery_pct, network_status, computed_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,NOW())
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$12,$9,$10,$11,NOW())
      ON CONFLICT (patient_id) DO UPDATE SET
        location_state   = EXCLUDED.location_state,
        safety_state     = EXCLUDED.safety_state,
@@ -156,7 +208,7 @@ export async function evaluateAwareness(
     [
       patientId, location_state, safety_state, routine_state, engagement_state,
       lat, lng, last_known_zone_id, stationary_since,
-      battery_pct ?? null, network_status ?? null
+      battery_pct ?? null, network_status ?? null, obsIso,
     ],
   );
 
@@ -166,42 +218,14 @@ export async function evaluateAwareness(
 
   const prevSafetyState: string | undefined = prev?.safety_state;
 
-  // ─── 7. Alert creation & push notifications ───────────────────────────────
-  // Only create alerts for High/Medium confidence GPS (TDD §1.2)
+  // ─── 7. Non-critical push notifications ────────────────────────────────────
+  // Canonical safety alerts (SOS + ZONE_BREACH) are created exclusively by
+  // AuthoritativeSafetyService. Awareness never writes a second alert model.
+  // It may still send informational push messages for approaching boundaries,
+  // safe returns, and prolonged stationary states.
 
-  if (!isLowConfidence) {
-
-    // 7a. ZONE_EXIT — patient breached a zone
-    for (const zone of breachedZones) {
-      const severity = safety_state === 'CRITICAL' ? 'CRITICAL' : 'WARNING';
-      const dedupKey = `zone_exit:${patientId}:${zone.id}:${today}`;
-      const insertResult = await pool.query(
-        `INSERT INTO geofence_alerts
-           (patient_id, zone_id, alert_type, severity, lat, lng, distance_from_zone_m, dedup_key)
-         VALUES ($1,$2,'ZONE_EXIT',$3,$4,$5,$6,$7)
-         ON CONFLICT (dedup_key) DO NOTHING
-         RETURNING id`,
-        [patientId, zone.id, severity, lat, lng, Math.round(zone.distance_m), dedupKey],
-      );
-
-      if (insertResult.rows[0]) {
-        // Only send push if this is a new alert row (not a duplicate)
-        await sendToCareCircle(patientId, {
-          title: severity === 'CRITICAL' ? '🚨 Critical Safety Alert' : '⚠️ Geofence Alert',
-          body:  `${patientName} ${STATE_LABELS.ZONE_EXIT} (${zone.label}).`,
-          data:  {
-            type:       'ZONE_EXIT',
-            patientId,
-            zoneId:     zone.id,
-            alertId:    insertResult.rows[0].id,
-            severity,
-          },
-        }, 'ZONE_EXIT');
-        void broadcastNewAlert(insertResult.rows[0].id, patientId);
-      }
-    }
-
-    // 7b. ZONE_ENTER — patient returned inside a zone (was previously in BREACH)
+  if (!isLowConfidence && obsFreshness.freshness_tier === 'CURRENT') {
+    // 7a. ZONE_ENTER — patient returned inside a zone (was previously in BREACH)
     if (safetyEval === 'SAFE' && prevSafetyState && ['BREACH', 'CRITICAL'].includes(prevSafetyState)) {
       // Find the zone the patient is now inside
       const zones = await pool.query(
@@ -216,60 +240,34 @@ export async function evaluateAwareness(
       for (const zone of zones.rows) {
         const dist = haversineMetres(lat, lng, zone.center_lat, zone.center_lng);
         if (dist <= zone.radius_m) {
-          const dedupKey = `zone_enter:${patientId}:${zone.id}:${Math.floor(Date.now() / 300000)}`;
-          const insertResult = await pool.query(
-            `INSERT INTO geofence_alerts
-               (patient_id, zone_id, alert_type, severity, lat, lng, distance_from_zone_m, dedup_key)
-             VALUES ($1,$2,'ZONE_ENTER','INFO',$3,$4,$5,$6)
-             ON CONFLICT (dedup_key) DO NOTHING
-             RETURNING id`,
-            [patientId, zone.id, lat, lng, 0, dedupKey],
-          );
-          if (insertResult.rows[0]) {
-            await sendToCareCircle(patientId, {
-              title: '✅ Patient Returned Safely',
-              body:  `${patientName} ${STATE_LABELS.ZONE_ENTER} (${zone.label}).`,
-              data:  {
-                type:    'ZONE_ENTER',
-                patientId,
-                zoneId:  zone.id,
-                alertId: insertResult.rows[0].id,
-              },
-            }, 'GENERAL');
-            void broadcastNewAlert(insertResult.rows[0].id, patientId);
-          }
-          break; // Only alert for the first matching zone
+          await sendToCareCircle(patientId, {
+            title: '✅ Patient Returned Safely',
+            body:  `${patientName} ${STATE_LABELS.ZONE_ENTER} (${zone.label}).`,
+            data:  {
+              type:    'ZONE_ENTER',
+              patientId,
+              zoneId:  zone.id,
+            },
+          }, 'GENERAL');
+          break; // Only notify for the first matching zone
         }
       }
     }
 
-    // 7c. APPROACHING_BOUNDARY — patient nearing edge of a zone
+    // 7b. APPROACHING_BOUNDARY — patient nearing edge of a zone
     for (const zone of approachingZones) {
-      const dedupKey = `approaching:${patientId}:${zone.id}:${Math.floor(Date.now() / 600000)}`; // 10-min dedup
-      const insertResult = await pool.query(
-        `INSERT INTO geofence_alerts
-           (patient_id, zone_id, alert_type, severity, lat, lng, distance_from_zone_m, dedup_key)
-         VALUES ($1,$2,'APPROACHING_BOUNDARY','INFO',$3,$4,$5,$6)
-         ON CONFLICT (dedup_key) DO NOTHING
-         RETURNING id`,
-        [patientId, zone.id, lat, lng, Math.round(zone.radius_m - zone.distance_m + zone.radius_m), dedupKey],
-      );
-      if (insertResult.rows[0]) {
-        await sendToCareCircle(patientId, {
-          title: '📍 Approaching Zone Boundary',
-          body:  `${patientName} ${STATE_LABELS.APPROACHING_BOUNDARY} (${zone.label}).`,
-          data:  {
-            type:    'APPROACHING_BOUNDARY',
-            patientId,
-            zoneId:  zone.id,
-            alertId: insertResult.rows[0].id,
-          },
-        }, 'APPROACHING_BOUNDARY');
-        void broadcastNewAlert(insertResult.rows[0].id, patientId);
-      }
+      await sendToCareCircle(patientId, {
+        title: '📍 Approaching Zone Boundary',
+        body:  `${patientName} ${STATE_LABELS.APPROACHING_BOUNDARY} (${zone.label}).`,
+        data:  {
+          type:    'APPROACHING_BOUNDARY',
+          patientId,
+          zoneId:  zone.id,
+        },
+      }, 'APPROACHING_BOUNDARY');
     }
 
-    // 7d. STATIONARY_UNKNOWN — escalate notification if > 10 min stationary outside
+    // 7c. STATIONARY_UNKNOWN — escalate notification if > 10 min stationary outside
     if (safety_state === 'CRITICAL' && prevSafetyState !== 'CRITICAL') {
       await sendToCareCircle(patientId, {
         title: '🚨 Emergency: Patient Stationary Outside Safe Zone',
@@ -282,28 +280,61 @@ export async function evaluateAwareness(
   const latestBattery = battery_pct !== undefined ? battery_pct : (prev?.battery_pct ?? null);
   const latestNetwork = network_status !== undefined ? network_status : (prev?.network_status ?? null);
 
+  const derived = deriveSafetyObservation({
+    locationSharingEnabled: true,
+    lastPingAt: obsIso,
+    accuracyM: accuracy_m,
+    monitoredZoneCount,
+    rawSafetyState: safety_state,
+    locationState: location_state,
+    sosActive: Boolean(prev?.sos_active),
+    openAlertsCount,
+    confirmedInside,
+    boundaryUncertain,
+    geofenceState: obsFreshness.freshness_tier === 'CURRENT' && !isLowConfidence ? safetyEval : null,
+  });
+
   // ─── 8. WebSocket state:change broadcast ─────────────────────────────────
   // Emit updated state to all caregivers/family watching this patient
+  const nowIso = new Date().toISOString();
+  const freshness = computeLocationFreshness(obsIso, accuracy_m);
   try {
+    const latestConsent = await pool.query(
+      `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
+      [patientId],
+    );
+    if (latestConsent.rows[0]?.location_sharing_enabled === false) {
+      return;
+    }
     const { io } = await import('../../server');
     io.to(`patient:${patientId}`).emit('state:change', {
-      patient_id:      patientId,
+      patient_id:           patientId,
       location_state,
-      safety_state,
+      safety_state:         derived.safety_state,
+      safety_verified:      derived.safety_verified,
+      safety_observation_status: derived.safety_observation_status,
+      incident_status:      derived.incident_status,
+      open_incidents_count: derived.open_incidents_count,
       routine_state,
       engagement_state,
-      last_known_lat:  lat,
-      last_known_lng:  lng,
+      last_known_lat:       lat,
+      last_known_lng:       lng,
       last_known_zone_id,
-      current_zone_name,
-      computed_at:     new Date().toISOString(),
-      speed:           speed_kmh,
-      speed_kmh:       speed_kmh,
-      accuracy:        accuracy_m,
-      accuracy_m:      accuracy_m,
-      coords:          { latitude: lat, longitude: lng },
-      battery_pct:     latestBattery,
-      network_status:  latestNetwork,
+      current_zone_name:    freshness.freshness_tier === 'CURRENT' && !isLowConfidence ? current_zone_name : null,
+      last_ping_at:         obsIso,
+      location_freshness:    derived.location_freshness,
+      is_low_confidence:     freshness.is_low_confidence,
+      is_boundary_uncertain: boundaryUncertain,
+      monitored_zone_count:  monitoredZoneCount,
+      has_active_safe_zone:  monitoredZoneCount > 0,
+      computed_at:          nowIso,
+      speed:                speed_kmh,
+      speed_kmh:            speed_kmh,
+      accuracy:             accuracy_m,
+      accuracy_m:           accuracy_m,
+      coords:               { latitude: lat, longitude: lng },
+      battery_pct:          latestBattery,
+      network_status:       latestNetwork,
     });
   } catch (_) {
     // WebSocket unavailable — not fatal
@@ -330,25 +361,108 @@ export async function updateEngagement(patientId: string, state: string) {
 
 // ─── State queries ────────────────────────────────────────────────────────────
 
-export async function getPatientState(patientId: string) {
+function enrichStateRow(row: any, isPatientSelf = false) {
+  const sharingEnabled = row.location_sharing_enabled !== false;
+  const hideCoords = !sharingEnabled && !isPatientSelf;
+  const monitoredZoneCount = Number(row.monitored_zone_count ?? 0);
+  const derived = deriveSafetyObservation({
+    locationSharingEnabled: sharingEnabled,
+    lastPingAt: row.last_ping_at,
+    accuracyM: row.accuracy_m,
+    monitoredZoneCount,
+    rawSafetyState: row.safety_state,
+    locationState: row.location_state,
+    sosActive: row.sos_active,
+    openAlertsCount: row.open_alerts_count,
+    isPatientSelf,
+  });
+  const zoneName =
+    !hideCoords && derived.has_active_safe_zone ? (row.current_zone_name ?? null) : null;
+
+  return {
+    ...row,
+    last_known_lat: hideCoords ? null : row.last_known_lat,
+    last_known_lng: hideCoords ? null : row.last_known_lng,
+    last_known_zone_id: hideCoords ? null : row.last_known_zone_id,
+    safety_state: derived.safety_state,
+    safety_verified: derived.safety_verified,
+    safety_observation_status: derived.safety_observation_status,
+    incident_status: derived.incident_status,
+    open_incidents_count: derived.open_incidents_count,
+    has_open_incident: derived.has_open_incident,
+    location_sharing_enabled: sharingEnabled,
+    location_access_allowed: derived.location_access_allowed,
+    location_freshness: derived.location_freshness,
+    freshness_tier: derived.freshness_tier,
+    is_low_confidence: derived.is_low_confidence,
+    monitored_zone_count: monitoredZoneCount,
+    has_active_safe_zone: derived.has_active_safe_zone,
+    last_known_zone_name: zoneName,
+    current_zone_name: derived.freshness_tier === 'CURRENT' && !derived.is_low_confidence ? zoneName : null,
+  };
+}
+
+export async function getPatientState(patientId: string, actor?: { id: string; role: string }) {
   const result = await pool.query(
-    `SELECT ps.*, u.photo_url, u.name, sz.name AS current_zone_name
+    `SELECT ps.*, u.photo_url, u.name, sz.name AS current_zone_name, lp.accuracy_m,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
+            (
+              SELECT COUNT(*)::int
+              FROM safe_zone_monitors szm
+              JOIN safe_zones sz2 ON sz2.id = szm.safe_zone_id
+              JOIN care_circles c2 ON sz2.circle_id = c2.id
+              WHERE szm.patient_id = ps.patient_id
+                AND sz2.is_active = TRUE
+                AND c2.terminated_at IS NULL
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts sa
+              WHERE sa.patient_id = ps.patient_id AND sa.status <> 'RESOLVED'
+            ) AS open_alerts_count
      FROM patient_states ps
      JOIN users u ON u.id = ps.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = ps.patient_id
      LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
+     LEFT JOIN LATERAL (
+       SELECT accuracy_m FROM location_pings
+       WHERE patient_id = ps.patient_id
+       ORDER BY recorded_at DESC LIMIT 1
+     ) lp ON TRUE
      WHERE ps.patient_id = $1`,
     [patientId],
   );
   if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Patient state not found', 404);
-  return result.rows[0];
+  return enrichStateRow(result.rows[0], actor?.id === patientId);
 }
 
 export async function getAllPatientStates(caregiverId: string) {
   const result = await pool.query(
-    `SELECT ps.*, u.name, u.photo_url, sz.name AS current_zone_name
+    `SELECT ps.*, u.name, u.photo_url, sz.name AS current_zone_name, lp.accuracy_m,
+            COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
+            (
+              SELECT COUNT(*)::int
+              FROM safe_zone_monitors szm
+              JOIN safe_zones sz2 ON sz2.id = szm.safe_zone_id
+              JOIN care_circles c2 ON sz2.circle_id = c2.id
+              WHERE szm.patient_id = ps.patient_id
+                AND sz2.is_active = TRUE
+                AND c2.terminated_at IS NULL
+            ) AS monitored_zone_count,
+            (
+              SELECT COUNT(*)::int
+              FROM safety_alerts sa
+              WHERE sa.patient_id = ps.patient_id AND sa.status <> 'RESOLVED'
+            ) AS open_alerts_count
      FROM patient_states ps
      JOIN users u ON u.id = ps.patient_id
+     LEFT JOIN patient_profiles pp ON pp.user_id = ps.patient_id
      LEFT JOIN safe_zones sz ON sz.id = ps.last_known_zone_id
+     LEFT JOIN LATERAL (
+       SELECT accuracy_m FROM location_pings
+       WHERE patient_id = ps.patient_id
+       ORDER BY recorded_at DESC LIMIT 1
+     ) lp ON TRUE
      WHERE ps.patient_id IN (
        SELECT pa.patient_id FROM patient_assignments pa
        JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
@@ -359,77 +473,10 @@ export async function getAllPatientStates(caregiverId: string) {
          AND c.terminated_at IS NULL
      )
      ORDER BY
+       ps.sos_active DESC NULLS LAST,
        CASE ps.safety_state WHEN 'CRITICAL' THEN 0 WHEN 'BREACH' THEN 1 WHEN 'APPROACHING' THEN 2 ELSE 3 END,
        ps.computed_at DESC`,
     [caregiverId],
   );
-  return result.rows;
-}
-
-export async function triggerSOS(patientId: string) {
-  await pool.query(
-    `UPDATE patient_states SET sos_active = TRUE, safety_state = 'CRITICAL', computed_at = NOW()
-     WHERE patient_id = $1`,
-    [patientId],
-  );
-
-  const state = await pool.query('SELECT last_known_lat, last_known_lng FROM patient_states WHERE patient_id = $1', [patientId]);
-  const { last_known_lat = 0, last_known_lng = 0 } = state.rows[0] ?? {};
-  const patientRow = await pool.query('SELECT name FROM users WHERE id = $1', [patientId]);
-  const patientName: string = patientRow.rows[0]?.name ?? 'Your patient';
-
-  const alertResult = await pool.query(
-    `INSERT INTO geofence_alerts (patient_id, alert_type, severity, lat, lng, dedup_key)
-     VALUES ($1,'SOS_TRIGGERED','CRITICAL',$2,$3,$4)
-     ON CONFLICT (dedup_key) DO NOTHING RETURNING id`,
-    [patientId, last_known_lat, last_known_lng, `sos:${patientId}:${Math.floor(Date.now() / 60000)}`],
-  );
-
-  if (alertResult.rows[0]) {
-    await sendToCareCircle(patientId, {
-      title: '🆘 SOS — Immediate Response Required',
-      body:  `${patientName} has triggered an emergency SOS alert.`,
-      data:  { type: 'SOS_TRIGGERED', patientId, alertId: alertResult.rows[0].id },
-    }, 'SOS_TRIGGERED');
-    void broadcastNewAlert(alertResult.rows[0].id, patientId);
-  }
-
-  try {
-    const { io } = await import('../../server');
-    io.to(`patient:${patientId}`).emit('sos:triggered', {
-      patient_id: patientId,
-      alert:      alertResult.rows[0] ?? null,
-      ts:         new Date().toISOString(),
-    });
-  } catch (_) {}
-}
-
-async function broadcastNewAlert(alertId: string, patientId: string) {
-  try {
-    const result = await pool.query(
-      `SELECT ga.*, 
-              u_ack.name AS acknowledged_by_name, 
-              u_ack.role AS acknowledged_by_role, 
-              u_res.name AS resolved_by_name, 
-              u_res.role AS resolved_by_role, 
-              u_resp.name AS responder_name, 
-              u_resp.role AS responder_role,
-              u_pat.name AS patient_name
-       FROM geofence_alerts ga
-       LEFT JOIN users u_ack ON u_ack.id = ga.acknowledged_by
-       LEFT JOIN users u_res ON u_res.id = ga.resolved_by
-       LEFT JOIN users u_resp ON u_resp.id = ga.responder_id
-       LEFT JOIN users u_pat ON u_pat.id = ga.patient_id
-       WHERE ga.id = $1`,
-      [alertId],
-    );
-    const fullAlert = result.rows[0];
-    if (fullAlert) {
-      const { io } = await import('../../server');
-      io.to(`patient:${patientId}`).emit('alert:new', { alert: fullAlert });
-      io.to(`patient:${patientId}`).emit('alert:updated', { alert: fullAlert });
-    }
-  } catch (err) {
-    console.error('[broadcastNewAlert] failed to broadcast:', err);
-  }
+  return result.rows.map((row: any) => enrichStateRow(row, false));
 }

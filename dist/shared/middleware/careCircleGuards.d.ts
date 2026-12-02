@@ -38,12 +38,7 @@ export declare function requireCirclePermission(permissionName: CanonicalPermiss
 export declare function requireActivePatientAssignment(patientIdParam?: string): (req: Request, _res: Response, next: NextFunction) => Promise<void>;
 /**
  * 5. requireRoutineDefinitionCRUDAuthority
- * Invariant (04-PATIENT-CARE.md §3, §14; TARGET_ARCHITECTURE.md §4.3):
- *   Professional Caregivers—regardless of whether they are a Circle member, assigned caregiver,
- *   or Circle Owner—must NOT create, edit, pause, resume, or delete routine definitions in V1.
- *   Allowed:
- *     - Capable Patient (self or assisted with routine management)
- *     - Authorized Family Member in the Circle coordinating the patient's care plan
+ * Patient-scoped variant of the canonical routine-definition policy.
  */
 export declare function requireRoutineDefinitionCRUDAuthority(patientIdParam?: string): (req: Request, _res: Response, next: NextFunction) => Promise<void>;
 /**

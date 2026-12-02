@@ -16,7 +16,7 @@ import { requireRelationship } from '../../shared/middleware/requireRelationship
 import { asyncHandler, ok, created } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
 import pool from '../../db/config';
-import { upsertDeviceToken, sendToCareCircle } from './fcm.service';
+import { upsertDeviceToken } from './fcm.service';
 import { z } from 'zod';
 
 const router = Router();
@@ -49,81 +49,31 @@ router.post('/sos/patient/:patientId',
       throw new AppError('ROLE_NOT_PERMITTED', 'Patients can only trigger SOS for themselves', 403);
     }
 
-    const state = await pool.query('SELECT last_known_lat, last_known_lng FROM patient_states WHERE patient_id = $1', [patientId]);
-    const lat = state.rows[0]?.last_known_lat ?? 0;
-    const lng = state.rows[0]?.last_known_lng ?? 0;
-
-    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
-    const alert = await authoritativeSafetyService.triggerSOS(patientId, lat, lng);
-
-    ok(res, { message: 'SOS triggered', alert });
-  }),
-);
-
-// ─── Helper to fetch populated alert ──────────────────────────────────────────
-async function fetchFullAlertDetails(alertId: string) {
-  const result = await pool.query(
-    `SELECT ga.*, 
-            u_ack.name AS acknowledged_by_name, 
-            u_ack.role AS acknowledged_by_role, 
-            u_res.name AS resolved_by_name, 
-            u_res.role AS resolved_by_role, 
-            u_resp.name AS responder_name, 
-            u_resp.role AS responder_role,
-            u_pat.name AS patient_name
-     FROM geofence_alerts ga
-     LEFT JOIN users u_ack ON u_ack.id = ga.acknowledged_by
-     LEFT JOIN users u_res ON u_res.id = ga.resolved_by
-     LEFT JOIN users u_resp ON u_resp.id = ga.responder_id
-     LEFT JOIN users u_pat ON u_pat.id = ga.patient_id
-     WHERE ga.id = $1`,
-    [alertId],
-  );
-  return result.rows[0];
-}
-
-async function notifyCareCircleOfAlertUpdate(patientId: string, actorId: string, alertId: string, title: string, body: string, notificationType: string) {
-  try {
-    const cgRes = await pool.query(
-      `SELECT c.owner_id AS user_id
-       FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-       UNION
-       SELECT ccm.user_id
-       FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       JOIN care_circle_members ccm ON ccm.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-       UNION
-       SELECT cr.caregiver_id AS user_id
-       FROM patient_assignments pa
-       JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
-       JOIN care_circles c ON cr.circle_id = c.id
-       WHERE pa.patient_id = $1 AND pa.is_active = TRUE AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD') AND c.terminated_at IS NULL`,
+    const state = await pool.query(
+      `SELECT ps.last_known_lat, ps.last_known_lng, pp.location_sharing_enabled
+       FROM patient_states ps
+       LEFT JOIN patient_profiles pp ON pp.user_id = ps.patient_id
+       WHERE ps.patient_id = $1`,
       [patientId]
     );
-    const recipients = cgRes.rows.map((r: any) => r.user_id).filter((id: string) => id !== actorId);
-    
-    if (patientId !== actorId) {
-      recipients.push(patientId);
-    }
+    const sharingEnabled = state.rows[0]?.location_sharing_enabled !== false;
+    const rawLat = state.rows[0]?.last_known_lat;
+    const rawLng = state.rows[0]?.last_known_lng;
+    const lat = sharingEnabled && rawLat != null && Number.isFinite(Number(rawLat)) ? Number(rawLat) : undefined;
+    const lng = sharingEnabled && rawLng != null && Number.isFinite(Number(rawLng)) ? Number(rawLng) : undefined;
 
-    const { createInAppNotification } = await import('./notification.service');
-    for (const recipientId of recipients) {
-      await createInAppNotification({
-        userId: recipientId,
-        notificationType: notificationType as any,
-        priority: 'HIGH',
-        title,
-        body,
-        payload: { alertId, patientId }
-      });
-    }
-  } catch (err) {
-    console.error('Failed to notify care circle of alert update:', err);
-  }
-}
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const { alert, delivery } = await authoritativeSafetyService.triggerSOSWithDelivery(patientId, lat, lng);
+
+    ok(res, {
+      message: delivery.emergency_notified
+        ? 'SOS triggered'
+        : 'SOS recorded, but no external Care Circle emergency notification was delivered',
+      alert,
+      delivery,
+    });
+  }),
+);
 
 // ─── Alert List for a Patient (Canonical safety_alerts) ───────────────────────
 
@@ -138,6 +88,7 @@ router.get('/patient/:patientId',
              u.name AS patient_name,
              c.name AS circle_name,
              sz.name AS safe_zone_name,
+             sz.name AS zone_name,
              u_res.name AS resolved_by_name
       FROM safety_alerts sa
       JOIN users u ON u.id = sa.patient_id
@@ -152,12 +103,18 @@ router.get('/patient/:patientId',
     if (status) { query += ` AND sa.status = $${i++}`; params.push(status); }
     if (cursor) { query += ` AND sa.triggered_at < $${i++}`; params.push(cursor); }
 
+    const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
     query += ` ORDER BY sa.triggered_at DESC LIMIT $${i}`;
-    params.push(parseInt(limit) + 1);
+    params.push(parsedLimit + 1);
 
     const result = await pool.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const alerts = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
+    const has_more = result.rows.length > parsedLimit;
+    const rawAlerts = has_more ? result.rows.slice(0, parsedLimit) : result.rows;
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alerts = await authoritativeSafetyService.sanitizeAlertsForActor(rawAlerts, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
 
     ok(res, { alerts, has_more, next_cursor: has_more ? alerts[alerts.length - 1].triggered_at : null });
   }),
@@ -190,102 +147,6 @@ router.post('/:alertId/resolve',
     const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
     const result = await authoritativeSafetyService.resolveAlert(req.params.alertId, req.user!, req.body?.notes);
     ok(res, result);
-  }),
-);
-
-// ─── Resolve Patient Incident ─────────────────────────────────────────────────
-
-router.post('/patient/:patientId/resolve',
-  asyncHandler(async (req: Request, res: Response) => {
-    const { patientId } = req.params;
-    const userId = req.user!.id;
-
-    // INVARIANT (TARGET_ARCHITECTURE.md §3.6): Resolving an alert is strictly Circle Owner only in V1
-    const circleCheck = await pool.query(
-      `SELECT c.owner_id FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL`,
-      [patientId]
-    );
-
-    if (circleCheck.rows.length === 0) {
-      throw new AppError('CIRCLE_NOT_FOUND', 'Active Care Circle not found for patient', 404);
-    }
-
-    const isOwner = circleCheck.rows.some((r: any) => r.owner_id === userId);
-    if (!isOwner) {
-      throw new AppError('OWNER_ONLY', 'Resolving safety alerts is strictly Circle Owner only in V1', 403);
-    }
-
-    // Fetch active safety alerts before resolving
-    const activeAlertsResult = await pool.query(
-      `SELECT id FROM safety_alerts WHERE patient_id = $1 AND status != 'RESOLVED'`,
-      [patientId]
-    );
-
-    // Resolve all open safety_alerts for this patient
-    for (const row of activeAlertsResult.rows) {
-      await pool.query(
-        `UPDATE safety_alerts
-         SET status = 'RESOLVED', resolved_at = NOW(), resolved_by = $1
-         WHERE id = $2`,
-        [userId, row.id]
-      );
-      await pool.query(
-        `INSERT INTO safety_alert_responses (alert_id, responder_id, action, notes)
-         VALUES ($1, $2, 'RESOLVED', 'Resolved via patient incident resolution')`,
-        [row.id, userId]
-      );
-    }
-
-    // 2. Set patient safety state back to SAFE and reset sos_active to FALSE
-    await pool.query(
-      `UPDATE patient_states
-       SET safety_state = 'SAFE', sos_active = FALSE, computed_at = NOW()
-       WHERE patient_id = $1`,
-      [patientId],
-    );
-
-    // 3. Broadcast to websocket room
-    try {
-      const { io } = await import('../../server');
-      io.to(`patient:${patientId}`).emit('state:change', {
-        patient_id: patientId,
-        safety_state: 'SAFE',
-        sos_active: false,
-        computed_at: new Date().toISOString(),
-      });
-
-      for (const row of activeAlertsResult.rows) {
-        io.to(`patient:${patientId}`).emit('alert:resolved', {
-          alertId: row.id,
-          resolvedBy: userId,
-          resolvedAt: new Date().toISOString(),
-        });
-      }
-    } catch (_) {}
-
-    // Send notifications to Care Circle
-    try {
-      const patientRow = await pool.query('SELECT name FROM users WHERE id = $1', [patientId]);
-      const patientName = patientRow.rows[0]?.name || 'Patient';
-      const actorName = req.user!.name || 'A care circle member';
-
-      for (const row of activeAlertsResult.rows) {
-        await notifyCareCircleOfAlertUpdate(
-          patientId,
-          userId,
-          row.id,
-          'Alert Resolved',
-          `${actorName} resolved the alert for ${patientName}.`,
-          'ALERT_RESOLVED'
-        );
-      }
-    } catch (err) {
-      console.error('Failed to notify care circle of alert resolution:', err);
-    }
-
-    ok(res, { success: true });
   }),
 );
 
@@ -348,20 +209,35 @@ router.get('/caregiver/feed',
       params.push(cursor);
     }
 
+    const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 30, 1), 100);
     query += ` GROUP BY sa.id, u.name, u_res.name
                ORDER BY sa.triggered_at DESC LIMIT $${params.length + 1}`;
-    params.push(parseInt(limit) + 1);
+    params.push(parsedLimit + 1);
 
     const result = await pool.query(query, params);
-    const has_more = result.rows.length > parseInt(limit);
-    const alerts = has_more ? result.rows.slice(0, parseInt(limit)) : result.rows;
+    const has_more = result.rows.length > parsedLimit;
+    const rawAlerts = has_more ? result.rows.slice(0, parsedLimit) : result.rows;
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alerts = await authoritativeSafetyService.sanitizeAlertsForActor(rawAlerts, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
 
     ok(res, { alerts, has_more, next_cursor: has_more ? alerts[alerts.length - 1].triggered_at : null });
   }),
 );
 
 // ─── Notification Settings Imports ─────────────────────────────────────────────
-import { getOrCreateNotificationSettings, updateNotificationSettings } from './notification.service';
+import {
+  createInAppNotification,
+  getNotificationDetailForUser,
+  getNotificationHistoryPage,
+  getOrCreateNotificationSettings,
+  getUnreadNotificationCount,
+  markAllNotificationsReadForUser,
+  markNotificationReadForUser,
+  updateNotificationSettings,
+} from './notification.service';
 
 // ─── Notification Settings Endpoints ──────────────────────────────────────────
 
@@ -389,56 +265,80 @@ const deprecatedRemindersHandler = (_req: any, _res: any, next: any) => {
 router.all('/reminders', deprecatedRemindersHandler);
 router.all('/reminders/*', deprecatedRemindersHandler);
 
-// ─── Notification History Endpoints ──────────────────────────────────────────
+// ─── Permission-Scoped User-Facing Activity Alias ─────────────────────────────
+
+router.get('/activity',
+  asyncHandler(async (req: Request, res: Response) => {
+    const { activityService } = await import('../activity/activity.service');
+    const patientId = typeof req.query.patientId === 'string' ? req.query.patientId : undefined;
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.toUpperCase() : undefined;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : undefined;
+    const validCategories = new Set(['SAFETY', 'ROUTINE', 'CIRCLE', 'RELATIONSHIP']);
+    if (rawCat && !validCategories.has(rawCat)) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid activity category', 400);
+    }
+    const result = await activityService.getActivityFeed(
+      { id: req.user!.id, role: req.user!.role },
+      { patientId, category: rawCat as any, cursor, limit },
+    );
+    ok(res, result);
+  }),
+);
+
+// ─── Notification History & Authoritative Read-State Endpoints ────────────────
+
+router.get('/unread-count',
+  asyncHandler(async (req: Request, res: Response) => {
+    const unread_count = await getUnreadNotificationCount(req.user!.id);
+    ok(res, { unread_count });
+  }),
+);
 
 router.get('/history',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    const result = await pool.query(
-      `SELECT * FROM notification_logs
-       WHERE user_id = $1
-       ORDER BY created_at DESC
-       LIMIT 50`,
-      [userId]
-    );
-    ok(res, { notifications: result.rows });
+    const limit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : undefined;
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : undefined;
+    const page = await getNotificationHistoryPage(req.user!.id, req.user!.role, { limit, cursor });
+    ok(res, page);
+  }),
+);
+
+router.get('/notifications/:id',
+  asyncHandler(async (req: Request, res: Response) => {
+    const notification = await getNotificationDetailForUser(req.params.id, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, { notification });
   }),
 );
 
 router.post('/:id/read',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    const result = await pool.query(
-      `UPDATE notification_logs
-       SET is_read = TRUE, read_at = NOW(), opened = TRUE, opened_at = NOW()
-       WHERE id = $1 AND user_id = $2
-       RETURNING *`,
-      [req.params.id, userId]
-    );
-    if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Notification not found', 404);
-    ok(res, { notification: result.rows[0] });
+    const result = await markNotificationReadForUser(req.params.id, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, result);
   }),
 );
 
 router.post('/read-all',
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user!.id;
-    await pool.query(
-      `UPDATE notification_logs
-       SET is_read = TRUE, read_at = NOW(), opened = TRUE, opened_at = NOW()
-       WHERE user_id = $1 AND is_read = FALSE`,
-      [userId]
-    );
-    ok(res, { success: true });
+    const result = await markAllNotificationsReadForUser(req.user!.id);
+    ok(res, { success: true, ...result });
   }),
 );
 
-// ─── Test / Validation Endpoints (Dev) ────────────────────────────────────────
+// ─── Test / Validation Endpoints (Non-Production Only) ────────────────────────
 
-/** POST /alerts/test/notification — create a test notification for the caller. */
+/** POST /alerts/test/notification — create a test notification for the caller in dev/test only. */
 router.post('/test/notification',
   asyncHandler(async (req: Request, res: Response) => {
-    const { createInAppNotification } = await import('./notification.service');
+    if (process.env.NODE_ENV === 'production') {
+      throw new AppError('FORBIDDEN', 'Notification test endpoint is disabled in production', 403);
+    }
     const notification = await createInAppNotification({
       userId:           req.user!.id,
       notificationType: 'TEST_NOTIFICATION',
@@ -446,65 +346,20 @@ router.post('/test/notification',
       title:            '🔔 Test Notification',
       body:             `This is a test notification triggered at ${new Date().toLocaleTimeString()}.`,
       payload:          { isTest: true, triggeredAt: new Date().toISOString() },
+      isTest:           true,
     });
     created(res, { notification });
   }),
 );
 
-/** POST /alerts/test/reminder — create a reminder scheduled for right now. */
-router.post('/test/reminder',
+router.get('/:alertId',
   asyncHandler(async (req: Request, res: Response) => {
-    let patientId = req.user!.id;
-    if (req.user!.role !== 'PATIENT') {
-      const circleRes = await pool.query(
-        `SELECT pca.patient_id FROM patient_circle_associations pca
-         JOIN care_circles c ON pca.circle_id = c.id
-         WHERE c.owner_id = $1 AND c.terminated_at IS NULL LIMIT 1`,
-        [req.user!.id],
-      );
-      if (circleRes.rows[0]) {
-        patientId = circleRes.rows[0].patient_id;
-      }
-    }
-
-    const { createReminder } = await import('./reminders.service');
-    const reminder = await createReminder({
-      patientId,
-      referenceType: 'CUSTOM',
-      title:         '⏰ Test Reminder',
-      body:          `Test reminder created at ${new Date().toLocaleTimeString()}.`,
-      scheduledAt:   new Date().toISOString(), // Due immediately
+    const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+    const alert = await authoritativeSafetyService.getAlertDetail(req.params.alertId, {
+      id: req.user!.id,
+      role: req.user!.role,
     });
-
-    // Mark is_test
-    await pool.query(`UPDATE reminders SET is_test = TRUE WHERE id = $1`, [reminder.id]);
-
-    created(res, { reminder });
-  }),
-);
-
-/** POST /alerts/test/escalation — create a reminder backdated 30 min to trigger escalation. */
-router.post('/test/escalation',
-  asyncHandler(async (req: Request, res: Response) => {
-    const patientId = req.user!.id;
-    const backdated = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-
-    const { createReminder } = await import('./reminders.service');
-    const reminder = await createReminder({
-      patientId,
-      referenceType: 'CUSTOM',
-      title:         '🚨 Test Escalation Reminder',
-      body:          'This reminder was backdated 30 minutes to trigger the escalation engine.',
-      scheduledAt:   backdated,
-    });
-
-    // Mark is_test and set state to ACTIVE so sweep picks it up immediately
-    await pool.query(
-      `UPDATE reminders SET is_test = TRUE, state = 'ACTIVE' WHERE id = $1`,
-      [reminder.id]
-    );
-
-    created(res, { reminder });
+    ok(res, { alert });
   }),
 );
 
