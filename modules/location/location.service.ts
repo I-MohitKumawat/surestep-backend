@@ -47,8 +47,8 @@ export async function getCurrentLocation(patientId: string, isPatientSelf = fals
             ) AS monitored_zone_count,
             (
               SELECT COUNT(*)::int
-              FROM safety_alerts sa
-              WHERE sa.patient_id = lp.patient_id AND sa.status <> 'RESOLVED'
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = lp.patient_id AND open_al.status <> 'RESOLVED'
             ) AS open_alerts_count
      FROM location_pings lp
      LEFT JOIN patient_states ps ON ps.patient_id = lp.patient_id

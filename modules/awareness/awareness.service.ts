@@ -417,8 +417,8 @@ export async function getPatientState(patientId: string, actor?: { id: string; r
             ) AS monitored_zone_count,
             (
               SELECT COUNT(*)::int
-              FROM safety_alerts sa
-              WHERE sa.patient_id = ps.patient_id AND sa.status <> 'RESOLVED'
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = ps.patient_id AND open_al.status <> 'RESOLVED'
             ) AS open_alerts_count
      FROM patient_states ps
      JOIN users u ON u.id = ps.patient_id
@@ -451,8 +451,8 @@ export async function getAllPatientStates(caregiverId: string) {
             ) AS monitored_zone_count,
             (
               SELECT COUNT(*)::int
-              FROM safety_alerts sa
-              WHERE sa.patient_id = ps.patient_id AND sa.status <> 'RESOLVED'
+              FROM safety_alerts open_al
+              WHERE open_al.patient_id = ps.patient_id AND open_al.status <> 'RESOLVED'
             ) AS open_alerts_count
      FROM patient_states ps
      JOIN users u ON u.id = ps.patient_id

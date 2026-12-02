@@ -510,8 +510,8 @@ export class CareCirclesService {
               ) AS monitored_zone_count,
               (
                 SELECT COUNT(*)::int
-                FROM safety_alerts sa
-                WHERE sa.patient_id = u.id AND sa.status <> 'RESOLVED'
+                FROM safety_alerts ssa
+                WHERE ssa.patient_id = u.id AND ssa.status <> 'RESOLVED'
               ) AS open_alerts_count
        FROM patient_circle_associations pca
        JOIN users u ON pca.patient_id = u.id
