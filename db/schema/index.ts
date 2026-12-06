@@ -38,6 +38,7 @@ export const users = pgTable('users', {
   photoUrl: text('photo_url'),
   isActive: boolean('is_active').notNull().default(true),
   onboardingComplete: boolean('onboarding_complete').notNull().default(false),
+  suppressEarlyRoutineConfirmation: boolean('suppress_early_routine_confirmation').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
@@ -317,6 +318,10 @@ export const routineDefinitions = pgTable('routine_definitions', {
   patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
   title: varchar('title', { length: 150 }).notNull(),
   category: varchar('category', { length: 30 }).notNull(),
+  categoryLabel: varchar('category_label', { length: 60 }),
+  linkedActivityId: varchar('linked_activity_id', { length: 64 }),
+  isOptional: boolean('is_optional').notNull().default(false),
+  scheduleTimezone: varchar('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
   description: text('description'),
   instructions: jsonb('instructions'),
   notes: text('notes'),
@@ -346,6 +351,20 @@ export const routineCompletions = pgTable('routine_completions', {
   completionSource: varchar('completion_source', { length: 30 }).notNull(),
   notes: text('notes'),
   completedAt: timestamp('completed_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const routineCompletionEvents = pgTable('routine_completion_events', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  occurrenceId: uuid('occurrence_id').notNull().references(() => routineOccurrences.id, { onDelete: 'cascade' }),
+  routineId: uuid('routine_id').notNull().references(() => routineDefinitions.id, { onDelete: 'cascade' }),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  eventType: varchar('event_type', { length: 20 }).notNull(),
+  actorId: uuid('actor_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  actorRole: varchar('actor_role', { length: 30 }).notNull(),
+  completionSource: varchar('completion_source', { length: 30 }),
+  reason: text('reason'),
+  clientOpId: varchar('client_op_id', { length: 128 }),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
 // ─── Location & Safe Zone Subsystem (TARGET_ARCHITECTURE §3.5) ────────────────
@@ -469,6 +488,9 @@ export type NewRoutineOccurrence = typeof routineOccurrences.$inferInsert;
 
 export type RoutineCompletion = typeof routineCompletions.$inferSelect;
 export type NewRoutineCompletion = typeof routineCompletions.$inferInsert;
+
+export type RoutineCompletionEvent = typeof routineCompletionEvents.$inferSelect;
+export type NewRoutineCompletionEvent = typeof routineCompletionEvents.$inferInsert;
 
 export type SafeZone = typeof safeZones.$inferSelect;
 export type NewSafeZone = typeof safeZones.$inferInsert;

@@ -28,6 +28,17 @@ import {
   isValidUuid,
   patientMediaService,
 } from '../media/patient-media.service';
+import { assertValidLinkedActivityId } from '../../shared/constants/activityRegistry';
+import { assertValidTimezone } from '../marketplace/publicationSafety';
+
+export type RoutineCategory =
+  | 'MEDICATION'
+  | 'MEAL'
+  | 'EXERCISE'
+  | 'HYGIENE'
+  | 'APPOINTMENT'
+  | 'ACTIVITY'
+  | 'CUSTOM';
 
 export interface RoutineSchedulePatternInput {
   frequency?: string;
@@ -46,7 +57,11 @@ export interface RoutineInstructionInput {
 
 export interface CreateRoutineDefinitionInput {
   title: string;
-  category: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
+  category: RoutineCategory;
+  categoryLabel?: string | null;
+  linkedActivityId?: string | null;
+  isOptional?: boolean;
+  scheduleTimezone?: string;
   description?: string | null;
   instructions?: RoutineInstructionInput[] | null;
   notes?: string | null;
@@ -55,7 +70,11 @@ export interface CreateRoutineDefinitionInput {
 
 export interface UpdateRoutineDefinitionInput {
   title?: string;
-  category?: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
+  category?: RoutineCategory;
+  categoryLabel?: string | null;
+  linkedActivityId?: string | null;
+  isOptional?: boolean;
+  scheduleTimezone?: string;
   description?: string | null;
   instructions?: RoutineInstructionInput[] | null;
   notes?: string | null;
@@ -76,6 +95,8 @@ export const ROUTINE_CATEGORIES = [
   'EXERCISE',
   'HYGIENE',
   'APPOINTMENT',
+  'ACTIVITY',
+  'CUSTOM',
 ] as const;
 
 /** Number of days, including today, for which occurrences are generated. */
@@ -364,6 +385,86 @@ interface OccurrenceWindowSlot {
   dow: number;
 }
 
+function resolveRoutineMetadata(input: {
+  category: RoutineCategory;
+  categoryLabel?: string | null;
+  linkedActivityId?: string | null;
+  isOptional?: boolean;
+  scheduleTimezone?: string | null;
+}): {
+  category: RoutineCategory;
+  categoryLabel: string | null;
+  linkedActivityId: string | null;
+  isOptional: boolean;
+  scheduleTimezone: string;
+} {
+  if (!ROUTINE_CATEGORIES.includes(input.category)) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Category must be one of: ${ROUTINE_CATEGORIES.join(', ')}`,
+      400,
+    );
+  }
+
+  let categoryLabel: string | null = null;
+  if (input.category === 'CUSTOM') {
+    const cleanLabel = typeof input.categoryLabel === 'string' ? input.categoryLabel.trim() : '';
+    if (cleanLabel.length < 2 || cleanLabel.length > 60) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Custom routine category requires a label between 2 and 60 characters',
+        400,
+      );
+    }
+    categoryLabel = cleanLabel;
+  }
+
+  let linkedActivityId: string | null = null;
+  if (input.category === 'ACTIVITY') {
+    linkedActivityId = assertValidLinkedActivityId(input.linkedActivityId);
+  } else if (
+    input.linkedActivityId !== undefined &&
+    input.linkedActivityId !== null &&
+    String(input.linkedActivityId).trim() !== ''
+  ) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      'linkedActivityId may only be specified when category is ACTIVITY',
+      400,
+    );
+  }
+
+  const isOptional = Boolean(input.isOptional);
+  if (input.category === 'MEDICATION' && isOptional) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      'Medication routines cannot be marked optional',
+      400,
+    );
+  }
+
+  let scheduleTimezone = APP_TIMEZONE;
+  if (input.scheduleTimezone !== undefined && input.scheduleTimezone !== null) {
+    try {
+      scheduleTimezone = assertValidTimezone(String(input.scheduleTimezone));
+    } catch {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        `Invalid IANA scheduleTimezone "${input.scheduleTimezone}"`,
+        400,
+      );
+    }
+  }
+
+  return {
+    category: input.category,
+    categoryLabel,
+    linkedActivityId,
+    isOptional,
+    scheduleTimezone,
+  };
+}
+
 export class AuthoritativeRoutinesService {
   private async notifyRoutineDefinitionChanged(
     patientId: string,
@@ -380,6 +481,103 @@ export class AuthoritativeRoutinesService {
     }
   }
 
+  private async emitOccurrenceUpdated(
+    patientId: string,
+    payload: {
+      occurrenceId: string;
+      patientId: string;
+      routineId: string;
+      status: string;
+      updatedBy: string;
+      completedBy?: string | null;
+      completedAt?: string | null;
+      undoneBy?: string | null;
+      undoneAt?: string | null;
+    },
+  ) {
+    try {
+      const { io } = await import('../../server');
+      io.to(`patient:${patientId}`).emit('routine:occurrence:updated', payload);
+      io.to(`patient:${patientId}`).emit('routine:update', payload);
+    } catch (_) {
+      // Socket fan-out is best-effort; occurrence mutation is already durable.
+    }
+  }
+
+  private async assertOccurrenceActionAuthorized(
+    client: any,
+    occ: any,
+    patientId: string,
+    routineId: string,
+    actorUser: User,
+  ): Promise<void> {
+    if ((patientId && occ.patient_id !== patientId) || (routineId && occ.routine_id !== routineId)) {
+      throw new AppError('NOT_FOUND', 'Routine occurrence not found for this patient and routine', 404);
+    }
+
+    const targetPatientId = occ.patient_id;
+    let isAuthorized = false;
+
+    if (actorUser.role === 'PATIENT') {
+      if (actorUser.id !== targetPatientId) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Not authorized to sign off routine occurrences for this patient',
+          403,
+        );
+      }
+      isAuthorized = true;
+    }
+
+    if (!isAuthorized && actorUser.role === 'CAREGIVER') {
+      const assignCheck = await client.query(
+        `SELECT pa.id
+         FROM patient_assignments pa
+         JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+         JOIN care_circles c ON cr.circle_id = c.id
+         WHERE cr.caregiver_id = $1
+           AND pa.patient_id = $2
+           AND pa.is_active = TRUE
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           AND c.terminated_at IS NULL`,
+        [actorUser.id, targetPatientId],
+      );
+      if (assignCheck.rows.length > 0) {
+        isAuthorized = true;
+      } else {
+        throw new AppError('CAREGIVER_NOT_ASSIGNED', 'Caregiver is not assigned to this patient', 403);
+      }
+    }
+
+    if (!isAuthorized) {
+      const familyCheck = await client.query(
+        `SELECT c.id
+         FROM patient_circle_associations pca
+         JOIN care_circles c ON pca.circle_id = c.id
+         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
+           AND (
+             c.owner_id = $2
+             OR EXISTS (
+               SELECT 1 FROM care_circle_members m
+               WHERE m.circle_id = c.id AND m.user_id = $2
+             )
+           )`,
+        [targetPatientId, actorUser.id],
+      );
+      if (familyCheck.rows.length > 0) {
+        isAuthorized = true;
+      }
+    }
+
+    if (!isAuthorized) {
+      throw new AppError(
+        'FORBIDDEN',
+        'Not authorized to sign off routine occurrences for this patient',
+        403,
+      );
+    }
+  }
+
   /**
    * 1. Create a Routine Definition and materialize its occurrence horizon.
    */
@@ -388,13 +586,13 @@ export class AuthoritativeRoutinesService {
       throw new AppError('VALIDATION_ERROR', 'Title must be at least 2 characters long', 400);
     }
 
-    if (!ROUTINE_CATEGORIES.includes(input.category)) {
-      throw new AppError(
-        'VALIDATION_ERROR',
-        `Category must be one of: ${ROUTINE_CATEGORIES.join(', ')}`,
-        400,
-      );
-    }
+    const meta = resolveRoutineMetadata({
+      category: input.category,
+      categoryLabel: input.categoryLabel,
+      linkedActivityId: input.linkedActivityId,
+      isOptional: input.isOptional,
+      scheduleTimezone: input.scheduleTimezone,
+    });
 
     const pattern = validateAndNormalizeSchedulePattern(input.schedulePattern);
     const instructions = normalizeInstructionsInput(input.instructions, patientId);
@@ -409,13 +607,19 @@ export class AuthoritativeRoutinesService {
       }
       const res = await client.query(
         `INSERT INTO routine_definitions (
-           patient_id, title, category, description, instructions, notes, schedule_pattern, is_active, created_by
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8)
+           patient_id, title, category, category_label, linked_activity_id,
+           is_optional, schedule_timezone, description, instructions, notes,
+           schedule_pattern, is_active, created_by
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, $12)
          RETURNING *`,
         [
           patientId,
           input.title.trim(),
-          input.category,
+          meta.category,
+          meta.categoryLabel,
+          meta.linkedActivityId,
+          meta.isOptional,
+          meta.scheduleTimezone,
           input.description || null,
           instructions ? JSON.stringify(instructions) : null,
           notes,
@@ -458,7 +662,35 @@ export class AuthoritativeRoutinesService {
 
       const current = check.rows[0];
       const newTitle = input.title !== undefined ? input.title.trim() : current.title;
-      const newCategory = input.category !== undefined ? input.category : current.category;
+      const newCategory: RoutineCategory =
+        input.category !== undefined ? input.category : current.category;
+      const newCategoryLabel =
+        input.categoryLabel !== undefined ? input.categoryLabel : current.category_label;
+      const newLinkedActivityId =
+        input.linkedActivityId !== undefined
+          ? input.linkedActivityId
+          : newCategory === 'ACTIVITY'
+            ? current.linked_activity_id
+            : null;
+      const newIsOptional =
+        input.isOptional !== undefined ? input.isOptional : Boolean(current.is_optional);
+      const newTimezone =
+        input.scheduleTimezone !== undefined
+          ? input.scheduleTimezone
+          : current.schedule_timezone || APP_TIMEZONE;
+
+      if (newTitle.length < 2) {
+        throw new AppError('VALIDATION_ERROR', 'Title must be at least 2 characters long', 400);
+      }
+
+      const meta = resolveRoutineMetadata({
+        category: newCategory,
+        categoryLabel: newCategoryLabel,
+        linkedActivityId: newLinkedActivityId,
+        isOptional: newIsOptional,
+        scheduleTimezone: newTimezone,
+      });
+
       const newDesc = input.description !== undefined ? input.description : current.description;
       const newInstructions =
         input.instructions !== undefined
@@ -475,30 +707,25 @@ export class AuthoritativeRoutinesService {
         ? validateAndNormalizeSchedulePattern(input.schedulePattern)
         : normalizeSchedulePattern(current.schedule_pattern);
 
-      if (newTitle.length < 2) {
-        throw new AppError('VALIDATION_ERROR', 'Title must be at least 2 characters long', 400);
-      }
-      if (input.category !== undefined && !ROUTINE_CATEGORIES.includes(newCategory)) {
-        throw new AppError(
-          'VALIDATION_ERROR',
-          `Category must be one of: ${ROUTINE_CATEGORIES.join(', ')}`,
-          400,
-        );
-      }
-
       if (input.instructions !== undefined && nextMediaIds.length > 0) {
         await patientMediaService.assertMediaOwnedByPatient(patientId, nextMediaIds, client);
       }
 
       const res = await client.query(
         `UPDATE routine_definitions
-         SET title = $1, category = $2, description = $3, instructions = $4, notes = $5,
-             schedule_pattern = $6, is_active = $7, updated_at = NOW()
-         WHERE id = $8 AND patient_id = $9
+         SET title = $1, category = $2, category_label = $3, linked_activity_id = $4,
+             is_optional = $5, schedule_timezone = $6, description = $7,
+             instructions = $8, notes = $9, schedule_pattern = $10, is_active = $11,
+             updated_at = NOW()
+         WHERE id = $12 AND patient_id = $13
          RETURNING *`,
         [
           newTitle,
-          newCategory,
+          meta.category,
+          meta.categoryLabel,
+          meta.linkedActivityId,
+          meta.isOptional,
+          meta.scheduleTimezone,
           newDesc,
           newInstructions ? JSON.stringify(newInstructions) : null,
           newNotes,
@@ -522,8 +749,8 @@ export class AuthoritativeRoutinesService {
          SET status = 'CANCELLED'
          WHERE routine_id = $1
            AND status = 'SCHEDULED'
-           AND scheduled_date >= ${TZ_CURRENT_DATE}`,
-        [routineId],
+           AND scheduled_date >= (NOW() AT TIME ZONE $2)::date`,
+        [routineId, meta.scheduleTimezone],
       );
 
       const definition = hydrateRowInstructions(res.rows[0], patientId);
@@ -619,15 +846,31 @@ export class AuthoritativeRoutinesService {
     await this.sweepOccurrenceStates(patientId);
 
     const res = await pool.query(
-      `SELECT o.*, d.title, d.category, d.description, d.instructions, d.notes,
-              c.completed_by, c.completion_source, c.notes as completion_notes,
-              c.completed_at as signed_off_at
+      `SELECT o.*,
+              d.title,
+              d.category,
+              d.category_label,
+              d.linked_activity_id,
+              d.is_optional,
+              COALESCE(NULLIF(d.schedule_timezone, ''), $3) AS schedule_timezone,
+              d.description,
+              d.instructions,
+              d.notes,
+              c.completed_by,
+              c.completion_source,
+              c.notes as completion_notes,
+              c.completed_at as signed_off_at,
+              (SELECT COUNT(*)::int FROM routine_completion_events e WHERE e.occurrence_id = o.id) AS completion_event_count
        FROM routine_occurrences o
        JOIN routine_definitions d ON o.routine_id = d.id
        LEFT JOIN routine_completions c ON o.id = c.occurrence_id
-       WHERE o.patient_id = $1 AND o.scheduled_date = COALESCE($2::date, ${TZ_CURRENT_DATE})
+       WHERE o.patient_id = $1
+         AND o.scheduled_date = COALESCE(
+           $2::date,
+           (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $3))::date
+         )
        ORDER BY o.scheduled_time ASC`,
-      [patientId, date || null],
+      [patientId, date || null, APP_TIMEZONE],
     );
 
     return res.rows.map((row) => hydrateRowInstructions(row, patientId));
@@ -635,11 +878,8 @@ export class AuthoritativeRoutinesService {
 
   /**
    * 7. Sign off a Routine Occurrence.
-   * Invariant (04-PATIENT-CARE.md §3, §12, §14):
-   *   - Care participation action confirming task completion.
-   *   - Records completion in routine_completions.
-   *   - Transitions occurrence status from SCHEDULED or ONGOING to COMPLETED.
-   *   - No skip or missed state.
+   * Transactional and idempotent when clientOpId matches a prior completion event.
+   * Preserves append-only history in routine_completion_events.
    */
   async signOffOccurrence(
     patientId: string,
@@ -647,7 +887,13 @@ export class AuthoritativeRoutinesService {
     occurrenceId: string,
     actorUser: User,
     notes?: string,
+    options?: { clientOpId?: string },
   ) {
+    const clientOpId =
+      typeof options?.clientOpId === 'string' && options.clientOpId.trim()
+        ? options.clientOpId.trim().slice(0, 128)
+        : null;
+
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -661,74 +907,28 @@ export class AuthoritativeRoutinesService {
         throw new AppError('NOT_FOUND', 'Routine occurrence not found', 404);
       }
 
-      if ((patientId && occ.patient_id !== patientId) || (routineId && occ.routine_id !== routineId)) {
-        throw new AppError('NOT_FOUND', 'Routine occurrence not found for this patient and routine', 404);
-      }
+      await this.assertOccurrenceActionAuthorized(client, occ, patientId, routineId, actorUser);
 
-      const targetPatientId = occ.patient_id;
-      let isAuthorized = false;
-
-      // 2a. Patient self sign-off only. A Patient must never fall through to the
-      // family/Circle-member branch for another Patient.
-      if (actorUser.role === 'PATIENT') {
-        if (actorUser.id !== targetPatientId) {
-          throw new AppError(
-            'FORBIDDEN',
-            'Not authorized to sign off routine occurrences for this patient',
-            403,
+      if (clientOpId) {
+        const existingOp = await client.query(
+          `SELECT * FROM routine_completion_events
+           WHERE patient_id = $1 AND event_type = 'COMPLETED' AND client_op_id = $2
+           LIMIT 1`,
+          [occ.patient_id, clientOpId],
+        );
+        if (existingOp.rows[0]) {
+          const existingComp = await client.query(
+            `SELECT * FROM routine_completions WHERE occurrence_id = $1 LIMIT 1`,
+            [occurrenceId],
           );
+          await client.query('COMMIT');
+          return {
+            occurrence: occ,
+            completion: existingComp.rows[0] ?? null,
+            event: existingOp.rows[0],
+            idempotentReplay: true,
+          };
         }
-        isAuthorized = true;
-      }
-
-      // 2b. Caregiver sign-off (active/notice-period relationship + active assignment)
-      if (!isAuthorized && actorUser.role === 'CAREGIVER') {
-        const assignCheck = await client.query(
-          `SELECT pa.id
-           FROM patient_assignments pa
-           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
-           JOIN care_circles c ON cr.circle_id = c.id
-           WHERE cr.caregiver_id = $1
-             AND pa.patient_id = $2
-             AND pa.is_active = TRUE
-             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
-             AND c.terminated_at IS NULL`,
-          [actorUser.id, targetPatientId],
-        );
-        if (assignCheck.rows.length > 0) {
-          isAuthorized = true;
-        } else {
-          throw new AppError('CAREGIVER_NOT_ASSIGNED', 'Caregiver is not assigned to this patient', 403);
-        }
-      }
-
-      // 2c. Family Member / Circle Member sign-off
-      if (!isAuthorized) {
-        const familyCheck = await client.query(
-          `SELECT c.id
-           FROM patient_circle_associations pca
-           JOIN care_circles c ON pca.circle_id = c.id
-           WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-             AND (
-               c.owner_id = $2
-               OR EXISTS (
-                 SELECT 1 FROM care_circle_members m
-                 WHERE m.circle_id = c.id AND m.user_id = $2
-               )
-             )`,
-          [targetPatientId, actorUser.id],
-        );
-        if (familyCheck.rows.length > 0) {
-          isAuthorized = true;
-        }
-      }
-
-      if (!isAuthorized) {
-        throw new AppError(
-          'FORBIDDEN',
-          'Not authorized to sign off routine occurrences for this patient',
-          403,
-        );
       }
 
       if (occ.status === 'COMPLETED') {
@@ -775,27 +975,40 @@ export class AuthoritativeRoutinesService {
         [occurrenceId, actorUser.id, completionSource, notes || null],
       );
 
+      const eventRes = await client.query(
+        `INSERT INTO routine_completion_events (
+           occurrence_id, routine_id, patient_id, event_type,
+           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at
+         ) VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8, NOW())
+         RETURNING *`,
+        [
+          occurrenceId,
+          occ.routine_id,
+          occ.patient_id,
+          actorUser.id,
+          actorUser.role,
+          completionSource,
+          notes || null,
+          clientOpId,
+        ],
+      );
+
       await client.query('COMMIT');
 
-      try {
-        const { io } = await import('../../server');
-        const payload = {
-          occurrenceId,
-          patientId: occ.patient_id,
-          routineId: occ.routine_id,
-          status: 'COMPLETED',
-          completedBy: actorUser.id,
-          completedAt: compRes.rows[0].completed_at,
-        };
-        io.to(`patient:${occ.patient_id}`).emit('routine:occurrence:updated', payload);
-        io.to(`patient:${occ.patient_id}`).emit('routine:update', payload);
-      } catch (_) {
-        // Socket fan-out is best-effort; the sign-off is already durable.
-      }
+      await this.emitOccurrenceUpdated(occ.patient_id, {
+        occurrenceId,
+        patientId: occ.patient_id,
+        routineId: occ.routine_id,
+        status: 'COMPLETED',
+        updatedBy: actorUser.id,
+        completedBy: actorUser.id,
+        completedAt: compRes.rows[0].completed_at,
+      });
 
       return {
         occurrence: updatedOccRes.rows[0],
         completion: compRes.rows[0],
+        event: eventRes.rows[0],
       };
     } catch (err) {
       await client.query('ROLLBACK');
@@ -805,21 +1018,187 @@ export class AuthoritativeRoutinesService {
     }
   }
 
+  /**
+   * 8. Undo a completed Routine Occurrence.
+   * Authorized, transactional, idempotent, and preserves full completion + correction history.
+   */
+  async undoOccurrence(
+    patientId: string,
+    routineId: string,
+    occurrenceId: string,
+    actorUser: User,
+    reason?: string,
+    options?: { clientOpId?: string },
+  ) {
+    const clientOpId =
+      typeof options?.clientOpId === 'string' && options.clientOpId.trim()
+        ? options.clientOpId.trim().slice(0, 128)
+        : null;
+    const cleanReason =
+      typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : null;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const occRes = await client.query(
+        `SELECT
+           o.*,
+           COALESCE(NULLIF(d.schedule_timezone, ''), $2) AS schedule_timezone,
+           (
+             o.scheduled_date < (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $2))::date
+             OR (
+               o.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $2))::date
+               AND o.scheduled_time <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $2))::time
+             )
+           ) AS slot_arrived
+         FROM routine_occurrences o
+         JOIN routine_definitions d ON d.id = o.routine_id
+         WHERE o.id = $1
+         FOR UPDATE OF o`,
+        [occurrenceId, APP_TIMEZONE],
+      );
+      const occ = occRes.rows[0];
+      if (!occ) {
+        throw new AppError('NOT_FOUND', 'Routine occurrence not found', 404);
+      }
+
+      await this.assertOccurrenceActionAuthorized(client, occ, patientId, routineId, actorUser);
+
+      if (clientOpId) {
+        const existingOp = await client.query(
+          `SELECT * FROM routine_completion_events
+           WHERE patient_id = $1 AND event_type = 'UNDONE' AND client_op_id = $2
+           LIMIT 1`,
+          [occ.patient_id, clientOpId],
+        );
+        if (existingOp.rows[0]) {
+          await client.query('COMMIT');
+          return {
+            occurrence: occ,
+            event: existingOp.rows[0],
+            undone: true,
+            idempotentReplay: true,
+          };
+        }
+      }
+
+      if (occ.status === 'CANCELLED') {
+        throw new AppError('INVALID_STATE', 'Cannot undo a cancelled routine occurrence', 400);
+      }
+      if (occ.status === 'OVERDUE') {
+        throw new AppError('INVALID_STATE', 'Cannot undo an overdue routine occurrence', 400);
+      }
+
+      if (occ.status === 'SCHEDULED' || occ.status === 'ONGOING') {
+        const prevUndo = await client.query(
+          `SELECT * FROM routine_completion_events
+           WHERE occurrence_id = $1 AND event_type = 'UNDONE'
+           ORDER BY occurred_at DESC
+           LIMIT 1`,
+          [occurrenceId],
+        );
+        if (prevUndo.rows[0]) {
+          await client.query('COMMIT');
+          return {
+            occurrence: occ,
+            event: prevUndo.rows[0],
+            undone: true,
+            alreadyUndone: true,
+          };
+        }
+        throw new AppError(
+          'INVALID_STATE',
+          'Cannot undo a routine occurrence that has not been completed',
+          400,
+        );
+      }
+
+      const restoredStatus: 'SCHEDULED' | 'ONGOING' = occ.slot_arrived ? 'ONGOING' : 'SCHEDULED';
+
+      const eventRes = await client.query(
+        `INSERT INTO routine_completion_events (
+           occurrence_id, routine_id, patient_id, event_type,
+           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at
+         ) VALUES ($1, $2, $3, 'UNDONE', $4, $5, NULL, $6, $7, NOW())
+         RETURNING *`,
+        [
+          occurrenceId,
+          occ.routine_id,
+          occ.patient_id,
+          actorUser.id,
+          actorUser.role,
+          cleanReason,
+          clientOpId,
+        ],
+      );
+
+      await client.query(`DELETE FROM routine_completions WHERE occurrence_id = $1`, [occurrenceId]);
+
+      const updatedOccRes = await client.query(
+        `UPDATE routine_occurrences
+         SET status = $2, completed_at = NULL
+         WHERE id = $1
+         RETURNING *`,
+        [occurrenceId, restoredStatus],
+      );
+
+      await client.query('COMMIT');
+
+      await this.emitOccurrenceUpdated(occ.patient_id, {
+        occurrenceId,
+        patientId: occ.patient_id,
+        routineId: occ.routine_id,
+        status: restoredStatus,
+        updatedBy: actorUser.id,
+        undoneBy: actorUser.id,
+        undoneAt: eventRes.rows[0].occurred_at,
+      });
+
+      return {
+        occurrence: updatedOccRes.rows[0],
+        event: eventRes.rows[0],
+        undone: true,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * 9. Read chronological completion & correction audit trail for an occurrence.
+   */
+  async getOccurrenceHistory(patientId: string, occurrenceId: string) {
+    const res = await pool.query(
+      `SELECT e.*, u.name AS actor_name
+       FROM routine_completion_events e
+       LEFT JOIN users u ON u.id = e.actor_id
+       WHERE e.occurrence_id = $1 AND e.patient_id = $2
+       ORDER BY e.occurred_at ASC, e.id ASC`,
+      [occurrenceId, patientId],
+    );
+    return res.rows;
+  }
+
   // ─── Materialization & State Sweeps ────────────────────────────────────────
 
   private async getOccurrenceWindow(
     client: { query: (text: string, params?: any[]) => Promise<any> },
     horizonDays = OCCURRENCE_HORIZON_DAYS,
+    timezone = APP_TIMEZONE,
   ): Promise<OccurrenceWindowSlot[]> {
     const res = await client.query(
       `SELECT to_char(d, 'YYYY-MM-DD') AS scheduled_date,
               EXTRACT(DOW FROM d)::int AS dow
        FROM generate_series(
-         ${TZ_CURRENT_DATE}::timestamp,
-         (${TZ_CURRENT_DATE} + ($1::int - 1))::timestamp,
+         (NOW() AT TIME ZONE $2)::date::timestamp,
+         ((NOW() AT TIME ZONE $2)::date + ($1::int - 1))::timestamp,
          interval '1 day'
        ) AS d`,
-      [horizonDays],
+      [horizonDays, timezone],
     );
     return res.rows;
   }
@@ -832,7 +1211,11 @@ export class AuthoritativeRoutinesService {
     if (!definition?.is_active) return 0;
 
     const pattern = normalizeSchedulePattern(definition.schedule_pattern);
-    const window = await this.getOccurrenceWindow(client, horizonDays);
+    const tz =
+      typeof definition.schedule_timezone === 'string' && definition.schedule_timezone.trim()
+        ? definition.schedule_timezone.trim()
+        : APP_TIMEZONE;
+    const window = await this.getOccurrenceWindow(client, horizonDays, tz);
     const dates: string[] = [];
     const times: string[] = [];
 
@@ -897,16 +1280,21 @@ export class AuthoritativeRoutinesService {
    * Completed occurrences are never touched.
    */
   async sweepOccurrenceStates(patientId?: string, client: any = pool) {
-    const params: any[] = patientId ? [patientId] : [];
-    const patientFilter = patientId ? ' AND patient_id = $1' : '';
+    const params: any[] = patientId ? [APP_TIMEZONE, patientId] : [APP_TIMEZONE];
+    const patientFilter = patientId ? ' AND o.patient_id = $2' : '';
 
     const startedRes = await client.query(
-      `UPDATE routine_occurrences
-       SET status = 'ONGOING', started_at = COALESCE(started_at, NOW())
-       WHERE status = 'SCHEDULED'
+      `UPDATE routine_occurrences o
+       SET status = 'ONGOING', started_at = COALESCE(o.started_at, NOW())
+       FROM routine_definitions d
+       WHERE o.routine_id = d.id
+         AND o.status = 'SCHEDULED'
          AND (
-           scheduled_date < ${TZ_CURRENT_DATE}
-           OR (scheduled_date = ${TZ_CURRENT_DATE} AND scheduled_time <= ${TZ_CURRENT_TIME})
+           o.scheduled_date < (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+           OR (
+             o.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+             AND o.scheduled_time <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::time
+           )
          )${patientFilter}`,
       params,
     );
@@ -914,8 +1302,10 @@ export class AuthoritativeRoutinesService {
     const overdueRes = await client.query(
       `UPDATE routine_occurrences o
        SET status = 'OVERDUE'
-       WHERE o.status = 'ONGOING'
-         ${patientId ? 'AND o.patient_id = $1' : ''}
+       FROM routine_definitions d
+       WHERE o.routine_id = d.id
+         AND o.status = 'ONGOING'
+         ${patientFilter}
          AND EXISTS (
            SELECT 1
            FROM routine_occurrences n
@@ -926,8 +1316,11 @@ export class AuthoritativeRoutinesService {
                OR (n.scheduled_date = o.scheduled_date AND n.scheduled_time > o.scheduled_time)
              )
              AND (
-               n.scheduled_date < ${TZ_CURRENT_DATE}
-               OR (n.scheduled_date = ${TZ_CURRENT_DATE} AND n.scheduled_time <= ${TZ_CURRENT_TIME})
+               n.scheduled_date < (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+               OR (
+                 n.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+                 AND n.scheduled_time <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::time
+               )
              )
          )`,
       params,
@@ -948,7 +1341,8 @@ export class AuthoritativeRoutinesService {
        WHERE o.routine_id = d.id
          AND d.is_active = FALSE
          AND o.status = 'SCHEDULED'
-         AND o.scheduled_date >= ${TZ_CURRENT_DATE}`,
+         AND o.scheduled_date >= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date`,
+      [APP_TIMEZONE],
     );
     return res.rowCount ?? 0;
   }

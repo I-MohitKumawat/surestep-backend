@@ -38,8 +38,7 @@ async function isPatientLocationSharingEnabled(patientId: string): Promise<boole
     `SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`,
     [patientId],
   );
-  const val = res.rows[0]?.location_sharing_enabled;
-  return val === undefined || val === null ? true : Boolean(val);
+  return res.rows[0]?.location_sharing_enabled === true;
 }
 
 export async function recordObservation(req: Request, res: Response) {

@@ -12,6 +12,8 @@ exports.listOccurrences = listOccurrences;
 exports.uploadInstructionMedia = uploadInstructionMedia;
 exports.getInstructionMedia = getInstructionMedia;
 exports.signOffOccurrence = signOffOccurrence;
+exports.undoOccurrence = undoOccurrence;
+exports.getOccurrenceHistory = getOccurrenceHistory;
 const response_1 = require("../../shared/utils/response");
 const authoritative_routines_service_1 = require("./authoritative-routines.service");
 const AppError_1 = require("../../shared/errors/AppError");
@@ -86,7 +88,39 @@ async function signOffOccurrence(req, res) {
         patientId = occCheck.rows[0].patient_id;
         routineId = occCheck.rows[0].routine_id;
     }
-    const result = await authoritative_routines_service_1.authoritativeRoutinesService.signOffOccurrence(patientId, routineId, occurrenceId, req.user, req.body?.notes);
+    const clientOpId = typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
+        ? req.body.clientOpId.trim().slice(0, 128)
+        : undefined;
+    const result = await authoritative_routines_service_1.authoritativeRoutinesService.signOffOccurrence(patientId, routineId, occurrenceId, req.user, req.body?.notes, { clientOpId });
     (0, response_1.ok)(res, result);
+}
+async function undoOccurrence(req, res) {
+    let { patientId, routineId, occurrenceId } = req.params;
+    if (!patientId || !routineId) {
+        occurrenceId = occurrenceId || req.params.id;
+        const occCheck = await config_1.default.query(`SELECT routine_id, patient_id FROM routine_occurrences WHERE id = $1`, [occurrenceId]);
+        if (!occCheck.rows[0]) {
+            throw new AppError_1.AppError('NOT_FOUND', 'Routine occurrence not found', 404);
+        }
+        patientId = occCheck.rows[0].patient_id;
+        routineId = occCheck.rows[0].routine_id;
+    }
+    const clientOpId = typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
+        ? req.body.clientOpId.trim().slice(0, 128)
+        : undefined;
+    const result = await authoritative_routines_service_1.authoritativeRoutinesService.undoOccurrence(patientId, routineId, occurrenceId, req.user, req.body?.reason ?? req.body?.notes, { clientOpId });
+    (0, response_1.ok)(res, result);
+}
+async function getOccurrenceHistory(req, res) {
+    let { patientId, occurrenceId } = req.params;
+    if (!patientId) {
+        const occCheck = await config_1.default.query(`SELECT patient_id FROM routine_occurrences WHERE id = $1`, [occurrenceId]);
+        if (!occCheck.rows[0]) {
+            throw new AppError_1.AppError('NOT_FOUND', 'Routine occurrence not found', 404);
+        }
+        patientId = occCheck.rows[0].patient_id;
+    }
+    const events = await authoritative_routines_service_1.authoritativeRoutinesService.getOccurrenceHistory(patientId, occurrenceId);
+    (0, response_1.ok)(res, { events });
 }
 //# sourceMappingURL=routines.controller.js.map

@@ -20,6 +20,7 @@
  *     occurrences. Future SCHEDULED occurrences are cancelled and regenerated.
  */
 import { User } from '../../shared/types';
+export type RoutineCategory = 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT' | 'ACTIVITY' | 'CUSTOM';
 export interface RoutineSchedulePatternInput {
     frequency?: string;
     time?: string;
@@ -35,7 +36,11 @@ export interface RoutineInstructionInput {
 }
 export interface CreateRoutineDefinitionInput {
     title: string;
-    category: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
+    category: RoutineCategory;
+    categoryLabel?: string | null;
+    linkedActivityId?: string | null;
+    isOptional?: boolean;
+    scheduleTimezone?: string;
     description?: string | null;
     instructions?: RoutineInstructionInput[] | null;
     notes?: string | null;
@@ -43,7 +48,11 @@ export interface CreateRoutineDefinitionInput {
 }
 export interface UpdateRoutineDefinitionInput {
     title?: string;
-    category?: 'MEDICATION' | 'MEAL' | 'EXERCISE' | 'HYGIENE' | 'APPOINTMENT';
+    category?: RoutineCategory;
+    categoryLabel?: string | null;
+    linkedActivityId?: string | null;
+    isOptional?: boolean;
+    scheduleTimezone?: string;
     description?: string | null;
     instructions?: RoutineInstructionInput[] | null;
     notes?: string | null;
@@ -56,7 +65,7 @@ export interface NormalizedSchedulePattern {
     times: string[];
     daysOfWeek: number[];
 }
-export declare const ROUTINE_CATEGORIES: readonly ["MEDICATION", "MEAL", "EXERCISE", "HYGIENE", "APPOINTMENT"];
+export declare const ROUTINE_CATEGORIES: readonly ["MEDICATION", "MEAL", "EXERCISE", "HYGIENE", "APPOINTMENT", "ACTIVITY", "CUSTOM"];
 /** Number of days, including today, for which occurrences are generated. */
 export declare const OCCURRENCE_HORIZON_DAYS = 14;
 /**
@@ -73,6 +82,8 @@ export declare function normalizeInstructionsInput(raw: unknown, patientId?: str
 export declare function normalizeSchedulePattern(raw: unknown): NormalizedSchedulePattern;
 export declare class AuthoritativeRoutinesService {
     private notifyRoutineDefinitionChanged;
+    private emitOccurrenceUpdated;
+    private assertOccurrenceActionAuthorized;
     /**
      * 1. Create a Routine Definition and materialize its occurrence horizon.
      */
@@ -102,16 +113,51 @@ export declare class AuthoritativeRoutinesService {
     listOccurrences(patientId: string, date?: string): Promise<any[]>;
     /**
      * 7. Sign off a Routine Occurrence.
-     * Invariant (04-PATIENT-CARE.md §3, §12, §14):
-     *   - Care participation action confirming task completion.
-     *   - Records completion in routine_completions.
-     *   - Transitions occurrence status from SCHEDULED or ONGOING to COMPLETED.
-     *   - No skip or missed state.
+     * Transactional and idempotent when clientOpId matches a prior completion event.
+     * Preserves append-only history in routine_completion_events.
      */
-    signOffOccurrence(patientId: string, routineId: string, occurrenceId: string, actorUser: User, notes?: string): Promise<{
+    signOffOccurrence(patientId: string, routineId: string, occurrenceId: string, actorUser: User, notes?: string, options?: {
+        clientOpId?: string;
+    }): Promise<{
         occurrence: any;
         completion: any;
+        event: any;
+        idempotentReplay: boolean;
+    } | {
+        occurrence: any;
+        completion: any;
+        event: any;
+        idempotentReplay?: undefined;
     }>;
+    /**
+     * 8. Undo a completed Routine Occurrence.
+     * Authorized, transactional, idempotent, and preserves full completion + correction history.
+     */
+    undoOccurrence(patientId: string, routineId: string, occurrenceId: string, actorUser: User, reason?: string, options?: {
+        clientOpId?: string;
+    }): Promise<{
+        occurrence: any;
+        event: any;
+        undone: boolean;
+        idempotentReplay: boolean;
+        alreadyUndone?: undefined;
+    } | {
+        occurrence: any;
+        event: any;
+        undone: boolean;
+        alreadyUndone: boolean;
+        idempotentReplay?: undefined;
+    } | {
+        occurrence: any;
+        event: any;
+        undone: boolean;
+        idempotentReplay?: undefined;
+        alreadyUndone?: undefined;
+    }>;
+    /**
+     * 9. Read chronological completion & correction audit trail for an occurrence.
+     */
+    getOccurrenceHistory(patientId: string, occurrenceId: string): Promise<any[]>;
     private getOccurrenceWindow;
     /**
      * Idempotently generate all occurrence slots for one definition over the

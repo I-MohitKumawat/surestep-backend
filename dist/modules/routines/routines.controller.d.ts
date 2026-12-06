@@ -12,4 +12,6 @@ export declare function listOccurrences(req: Request, res: Response): Promise<vo
 export declare function uploadInstructionMedia(req: Request, res: Response): Promise<void>;
 export declare function getInstructionMedia(req: Request, res: Response): Promise<void>;
 export declare function signOffOccurrence(req: Request, res: Response): Promise<void>;
+export declare function undoOccurrence(req: Request, res: Response): Promise<void>;
+export declare function getOccurrenceHistory(req: Request, res: Response): Promise<void>;
 //# sourceMappingURL=routines.controller.d.ts.map

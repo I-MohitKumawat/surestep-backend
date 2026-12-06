@@ -120,12 +120,67 @@ export async function signOffOccurrence(req: Request, res: Response) {
     routineId = occCheck.rows[0].routine_id;
   }
 
+  const clientOpId =
+    typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
+      ? req.body.clientOpId.trim().slice(0, 128)
+      : undefined;
+
   const result = await authoritativeRoutinesService.signOffOccurrence(
     patientId,
     routineId,
     occurrenceId,
     req.user!,
     req.body?.notes,
+    { clientOpId },
   );
   ok(res, result);
+}
+
+export async function undoOccurrence(req: Request, res: Response) {
+  let { patientId, routineId, occurrenceId } = req.params;
+
+  if (!patientId || !routineId) {
+    occurrenceId = occurrenceId || req.params.id;
+    const occCheck = await pool.query(
+      `SELECT routine_id, patient_id FROM routine_occurrences WHERE id = $1`,
+      [occurrenceId],
+    );
+    if (!occCheck.rows[0]) {
+      throw new AppError('NOT_FOUND', 'Routine occurrence not found', 404);
+    }
+    patientId = occCheck.rows[0].patient_id;
+    routineId = occCheck.rows[0].routine_id;
+  }
+
+  const clientOpId =
+    typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
+      ? req.body.clientOpId.trim().slice(0, 128)
+      : undefined;
+
+  const result = await authoritativeRoutinesService.undoOccurrence(
+    patientId,
+    routineId,
+    occurrenceId,
+    req.user!,
+    req.body?.reason ?? req.body?.notes,
+    { clientOpId },
+  );
+  ok(res, result);
+}
+
+export async function getOccurrenceHistory(req: Request, res: Response) {
+  let { patientId, occurrenceId } = req.params;
+  if (!patientId) {
+    const occCheck = await pool.query(
+      `SELECT patient_id FROM routine_occurrences WHERE id = $1`,
+      [occurrenceId],
+    );
+    if (!occCheck.rows[0]) {
+      throw new AppError('NOT_FOUND', 'Routine occurrence not found', 404);
+    }
+    patientId = occCheck.rows[0].patient_id;
+  }
+
+  const events = await authoritativeRoutinesService.getOccurrenceHistory(patientId, occurrenceId);
+  ok(res, { events });
 }

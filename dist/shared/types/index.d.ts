@@ -35,6 +35,7 @@ export interface User {
     photo_url?: string;
     is_active: boolean;
     onboarding_complete: boolean;
+    suppress_early_routine_confirmation?: boolean;
     created_at: string;
     updated_at: string;
     deleted_at?: string;
@@ -60,6 +61,9 @@ export interface CareContext {
         locationSharingEnabled?: boolean | null;
         hasActiveCareCircle?: boolean;
         profileSubmitted?: boolean;
+    };
+    preferences?: {
+        suppressEarlyRoutineConfirmation: boolean;
     };
 }
 export interface UserMeResult {

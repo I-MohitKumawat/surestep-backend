@@ -180,7 +180,7 @@ async function mockQuery(sqlRaw, params = []) {
     if (sql.startsWith('INSERT INTO routine_occurrences')) {
         return { rows: [], rowCount: 0 };
     }
-    if (sql.startsWith("UPDATE routine_occurrences SET status = 'ONGOING'")) {
+    if (sql.startsWith("UPDATE routine_occurrences o SET status = 'ONGOING'")) {
         return { rows: [], rowCount: 0 };
     }
     if (sql.startsWith("UPDATE routine_occurrences o SET status = 'OVERDUE'")) {
@@ -241,6 +241,9 @@ async function mockQuery(sqlRaw, params = []) {
         state.completions.push(rec);
         return { rows: [rec] };
     }
+    if (sql.startsWith('INSERT INTO routine_completion_events')) {
+        return { rows: [{ id: 'evt-1', occurred_at: new Date().toISOString() }] };
+    }
     throw new Error(`Unhandled SQL in Batch 01 test mock: ${sql}`);
 }
 config_1.default.query = mockQuery;
@@ -289,7 +292,7 @@ async function run() {
         strict_1.default.equal(list.length, 4);
         strict_1.default.deepEqual(list.map((o) => o.scheduled_time), ['06:00', '08:00', '20:00', '21:00'], 'Occurrences ordered ascending by time');
         strict_1.default.equal(list[0].instructions[0].photoUrl, `/patients/${UUIDS.patientSelf}/routines/media/${UUIDS.media1}`, 'Instruction photoUrl hydrated strictly per patient');
-        strict_1.default.ok(state.observedSqlQueries.some((q) => q.includes("AT TIME ZONE 'Asia/Kolkata'")), 'Backend queries use explicit Asia/Kolkata timezone rather than raw UTC CURRENT_DATE');
+        strict_1.default.ok(state.observedSqlQueries.some((q) => q.includes('AT TIME ZONE') && !/\bCURRENT_DATE\b/.test(q)), 'Backend queries use explicit AT TIME ZONE rather than raw UTC CURRENT_DATE');
         console.log('  ✓ [PASS] 1. Occurrence retrieval, ordering, media URL hydration & IST timezone SQL verified');
         // 2. Malformed ?date rejects cleanly with 400 VALIDATION_ERROR
         const badDate = await req('GET', `/patients/${UUIDS.patientSelf}/routines/occurrences?date=not-a-date`, UUIDS.patientSelf);

@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.UpsertPatientProfileSchema = void 0;
 exports.getMe = getMe;
 exports.updateMe = updateMe;
+exports.updateMyPreferences = updateMyPreferences;
 exports.upsertPatientProfile = upsertPatientProfile;
 exports.updatePatientCapabilities = updatePatientCapabilities;
 exports.getPatientProfile = getPatientProfile;
@@ -60,7 +61,15 @@ const UpdateMeSchema = zod_1.z.object({
     date_of_birth: zod_1.z.string().optional(),
     gender: zod_1.z.string().max(20).optional(),
     photo_url: zod_1.z.string().optional(),
+    suppress_early_routine_confirmation: zod_1.z.boolean().optional(),
+    suppressEarlyRoutineConfirmation: zod_1.z.boolean().optional(),
 });
+const UpdateMyPreferencesSchema = zod_1.z
+    .object({
+    suppress_early_routine_confirmation: zod_1.z.boolean().optional(),
+    suppressEarlyRoutineConfirmation: zod_1.z.boolean().optional(),
+})
+    .strict();
 async function getMe(req, res) {
     const result = await svc.getMe(req.user.id);
     (0, response_1.ok)(res, result);
@@ -71,8 +80,37 @@ async function updateMe(req, res) {
         const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Validation failed';
         throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
     }
-    const user = await svc.updateMe(req.user.id, parsed.data);
-    (0, response_1.ok)(res, { user });
+    const { suppressEarlyRoutineConfirmation, suppress_early_routine_confirmation, ...rest } = parsed.data;
+    const suppressEarly = suppress_early_routine_confirmation ?? suppressEarlyRoutineConfirmation;
+    const user = await svc.updateMe(req.user.id, {
+        ...rest,
+        ...(suppressEarly !== undefined ? { suppress_early_routine_confirmation: suppressEarly } : {}),
+    });
+    (0, response_1.ok)(res, {
+        user,
+        preferences: {
+            suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+        },
+    });
+}
+async function updateMyPreferences(req, res) {
+    const parsed = UpdateMyPreferencesSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+        const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid preferences payload';
+        throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
+    }
+    const suppressEarly = parsed.data.suppress_early_routine_confirmation ?? parsed.data.suppressEarlyRoutineConfirmation;
+    if (suppressEarly === undefined) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'No user preference provided', 422);
+    }
+    const user = await svc.updateMe(req.user.id, {
+        suppress_early_routine_confirmation: suppressEarly,
+    });
+    (0, response_1.ok)(res, {
+        preferences: {
+            suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+        },
+    });
 }
 // ─── Patient Profile ─────────────────────────────────────────────────────────
 const PatientMedicationItemSchema = zod_1.z.object({

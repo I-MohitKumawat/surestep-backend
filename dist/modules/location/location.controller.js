@@ -76,8 +76,7 @@ const ObservationSchema = zod_1.z.object({
 });
 async function isPatientLocationSharingEnabled(patientId) {
     const res = await config_1.default.query(`SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1`, [patientId]);
-    const val = res.rows[0]?.location_sharing_enabled;
-    return val === undefined || val === null ? true : Boolean(val);
+    return res.rows[0]?.location_sharing_enabled === true;
 }
 async function recordObservation(req, res) {
     // Identity invariant: observations are emitted by the Patient's own device.

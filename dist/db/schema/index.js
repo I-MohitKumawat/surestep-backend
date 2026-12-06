@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.marketplaceReports = exports.savedOpportunities = exports.careRequirements = exports.caregiverAvailabilitySlots = exports.caregiverServices = exports.patientMediaAssets = exports.activityAttempts = exports.memoryViewMarkers = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.patientCapabilityAuditLogs = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
+exports.marketplaceReports = exports.savedOpportunities = exports.careRequirements = exports.caregiverAvailabilitySlots = exports.caregiverServices = exports.patientMediaAssets = exports.activityAttempts = exports.memoryViewMarkers = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletionEvents = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.patientCapabilityAuditLogs = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
 const drizzle_orm_1 = require("drizzle-orm");
 const pg_core_1 = require("drizzle-orm/pg-core");
 const bytea = (0, pg_core_1.customType)({
@@ -23,6 +23,7 @@ exports.users = (0, pg_core_1.pgTable)('users', {
     photoUrl: (0, pg_core_1.text)('photo_url'),
     isActive: (0, pg_core_1.boolean)('is_active').notNull().default(true),
     onboardingComplete: (0, pg_core_1.boolean)('onboarding_complete').notNull().default(false),
+    suppressEarlyRoutineConfirmation: (0, pg_core_1.boolean)('suppress_early_routine_confirmation').notNull().default(false),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
     deletedAt: (0, pg_core_1.timestamp)('deleted_at', { withTimezone: true }),
@@ -261,6 +262,10 @@ exports.routineDefinitions = (0, pg_core_1.pgTable)('routine_definitions', {
     patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),
     title: (0, pg_core_1.varchar)('title', { length: 150 }).notNull(),
     category: (0, pg_core_1.varchar)('category', { length: 30 }).notNull(),
+    categoryLabel: (0, pg_core_1.varchar)('category_label', { length: 60 }),
+    linkedActivityId: (0, pg_core_1.varchar)('linked_activity_id', { length: 64 }),
+    isOptional: (0, pg_core_1.boolean)('is_optional').notNull().default(false),
+    scheduleTimezone: (0, pg_core_1.varchar)('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
     description: (0, pg_core_1.text)('description'),
     instructions: (0, pg_core_1.jsonb)('instructions'),
     notes: (0, pg_core_1.text)('notes'),
@@ -288,6 +293,19 @@ exports.routineCompletions = (0, pg_core_1.pgTable)('routine_completions', {
     completionSource: (0, pg_core_1.varchar)('completion_source', { length: 30 }).notNull(),
     notes: (0, pg_core_1.text)('notes'),
     completedAt: (0, pg_core_1.timestamp)('completed_at', { withTimezone: true }).notNull().defaultNow(),
+});
+exports.routineCompletionEvents = (0, pg_core_1.pgTable)('routine_completion_events', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    occurrenceId: (0, pg_core_1.uuid)('occurrence_id').notNull().references(() => exports.routineOccurrences.id, { onDelete: 'cascade' }),
+    routineId: (0, pg_core_1.uuid)('routine_id').notNull().references(() => exports.routineDefinitions.id, { onDelete: 'cascade' }),
+    patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),
+    eventType: (0, pg_core_1.varchar)('event_type', { length: 20 }).notNull(),
+    actorId: (0, pg_core_1.uuid)('actor_id').notNull().references(() => exports.users.id, { onDelete: 'restrict' }),
+    actorRole: (0, pg_core_1.varchar)('actor_role', { length: 30 }).notNull(),
+    completionSource: (0, pg_core_1.varchar)('completion_source', { length: 30 }),
+    reason: (0, pg_core_1.text)('reason'),
+    clientOpId: (0, pg_core_1.varchar)('client_op_id', { length: 128 }),
+    occurredAt: (0, pg_core_1.timestamp)('occurred_at', { withTimezone: true }).notNull().defaultNow(),
 });
 // ─── Location & Safe Zone Subsystem (TARGET_ARCHITECTURE §3.5) ────────────────
 exports.safeZones = (0, pg_core_1.pgTable)('safe_zones', {

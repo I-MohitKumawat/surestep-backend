@@ -12,6 +12,7 @@ router.use(authenticate);
 // Own user
 router.get('/me', asyncHandler(ctrl.getMe));
 router.patch('/me', asyncHandler(ctrl.updateMe));
+router.patch('/me/preferences', asyncHandler(ctrl.updateMyPreferences));
 router.delete('/me', asyncHandler(ctrl.deleteMe));
 router.post('/change-phone', asyncHandler(ctrl.changePhone));
 

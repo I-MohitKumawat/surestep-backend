@@ -100,6 +100,14 @@ router.delete('/patients/:patientId/routines/:routineId', (0, careCircleGuards_1
 router.post('/patients/:patientId/routines/:routineId/occurrences/:occurrenceId/sign-off', (0, careCircleGuards_1.requireRoutineSignOffAuthority)('patientId'), (0, response_1.asyncHandler)(ctrl.signOffOccurrence));
 // POST   /routines/occurrences/:occurrenceId/sign-off (direct occurrence route — resource-aware guarded)
 router.post('/routines/occurrences/:occurrenceId/sign-off', (0, careCircleGuards_1.requireOccurrenceSignOffAuthority)('occurrenceId'), (0, response_1.asyncHandler)(ctrl.signOffOccurrence));
+// POST   /patients/:patientId/routines/:routineId/occurrences/:occurrenceId/undo
+router.post('/patients/:patientId/routines/:routineId/occurrences/:occurrenceId/undo', (0, careCircleGuards_1.requireRoutineSignOffAuthority)('patientId'), (0, response_1.asyncHandler)(ctrl.undoOccurrence));
+// POST   /routines/occurrences/:occurrenceId/undo
+router.post('/routines/occurrences/:occurrenceId/undo', (0, careCircleGuards_1.requireOccurrenceSignOffAuthority)('occurrenceId'), (0, response_1.asyncHandler)(ctrl.undoOccurrence));
+// GET    /routines/occurrences/:occurrenceId/history
+router.get('/routines/occurrences/:occurrenceId/history', (0, careCircleGuards_1.requireOccurrenceSignOffAuthority)('occurrenceId'), (0, response_1.asyncHandler)(ctrl.getOccurrenceHistory));
+// GET    /patients/:patientId/routines/occurrences/:occurrenceId/history
+router.get('/patients/:patientId/routines/occurrences/:occurrenceId/history', (0, careCircleGuards_1.requireActivePatientAssignment)('patientId'), (0, response_1.asyncHandler)(ctrl.getOccurrenceHistory));
 // ─── Retired routine/task surfaces (410 GONE) ────────────────────────────────
 router.all('/routines/patient/:patientId', deprecatedRoutineHandler);
 router.all('/routines/templates', deprecatedRoutineHandler);

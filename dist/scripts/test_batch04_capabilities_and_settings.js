@@ -603,6 +603,26 @@ async function mockQuery(sqlRaw, params = []) {
     }
     if (sql.startsWith('INSERT INTO routine_completions'))
         return { rows: [{ id: node_crypto_1.default.randomUUID() }] };
+    if (sql.includes('FROM routine_completion_events')) {
+        return { rows: [] };
+    }
+    if (sql.startsWith('INSERT INTO routine_completion_events')) {
+        return {
+            rows: [{
+                    id: node_crypto_1.default.randomUUID(),
+                    occurrence_id: params[0],
+                    routine_id: params[1],
+                    patient_id: params[2],
+                    event_type: 'COMPLETED',
+                    actor_id: params[3],
+                    actor_role: params[4],
+                    completion_source: params[5],
+                    reason: params[6],
+                    client_op_id: params[7] ?? null,
+                    occurred_at: new Date().toISOString(),
+                }],
+        };
+    }
     if (sql.startsWith("UPDATE routine_occurrences SET status = 'COMPLETED'")) {
         const occ = store.occurrences.find((o) => o.id === params[0]);
         if (occ)

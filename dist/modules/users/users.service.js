@@ -217,6 +217,9 @@ async function getMe(userId) {
                 hasActiveCareCircle,
                 profileSubmitted,
             },
+            preferences: {
+                suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+            },
         },
     };
 }
@@ -247,6 +250,10 @@ async function updateMe(userId, data) {
     if (data.photo_url !== undefined) {
         fields.push(`photo_url = $${i++}`);
         values.push(data.photo_url);
+    }
+    if (data.suppress_early_routine_confirmation !== undefined) {
+        fields.push(`suppress_early_routine_confirmation = $${i++}`);
+        values.push(Boolean(data.suppress_early_routine_confirmation));
     }
     if (fields.length === 0)
         throw new AppError_1.AppError('VALIDATION_ERROR', 'No fields to update', 422);

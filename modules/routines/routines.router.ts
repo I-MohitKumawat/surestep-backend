@@ -118,6 +118,30 @@ router.post('/routines/occurrences/:occurrenceId/sign-off',
   asyncHandler(ctrl.signOffOccurrence),
 );
 
+// POST   /patients/:patientId/routines/:routineId/occurrences/:occurrenceId/undo
+router.post('/patients/:patientId/routines/:routineId/occurrences/:occurrenceId/undo',
+  requireRoutineSignOffAuthority('patientId'),
+  asyncHandler(ctrl.undoOccurrence),
+);
+
+// POST   /routines/occurrences/:occurrenceId/undo
+router.post('/routines/occurrences/:occurrenceId/undo',
+  requireOccurrenceSignOffAuthority('occurrenceId'),
+  asyncHandler(ctrl.undoOccurrence),
+);
+
+// GET    /routines/occurrences/:occurrenceId/history
+router.get('/routines/occurrences/:occurrenceId/history',
+  requireOccurrenceSignOffAuthority('occurrenceId'),
+  asyncHandler(ctrl.getOccurrenceHistory),
+);
+
+// GET    /patients/:patientId/routines/occurrences/:occurrenceId/history
+router.get('/patients/:patientId/routines/occurrences/:occurrenceId/history',
+  requireActivePatientAssignment('patientId'),
+  asyncHandler(ctrl.getOccurrenceHistory),
+);
+
 // ─── Retired routine/task surfaces (410 GONE) ────────────────────────────────
 router.all('/routines/patient/:patientId', deprecatedRoutineHandler);
 router.all('/routines/templates', deprecatedRoutineHandler);

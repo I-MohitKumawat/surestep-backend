@@ -197,6 +197,9 @@ export async function getMe(userId: string): Promise<UserMeResult> {
         hasActiveCareCircle,
         profileSubmitted,
       },
+      preferences: {
+        suppressEarlyRoutineConfirmation: Boolean((user as any).suppress_early_routine_confirmation),
+      },
     },
   };
 }
@@ -210,6 +213,7 @@ export async function updateMe(
     date_of_birth?: string;
     gender?: string;
     photo_url?: string;
+    suppress_early_routine_confirmation?: boolean;
   },
 ): Promise<User> {
   const fields: string[] = [];
@@ -222,6 +226,10 @@ export async function updateMe(
   if (data.date_of_birth !== undefined)      { fields.push(`date_of_birth = $${i++}`);      values.push(data.date_of_birth); }
   if (data.gender !== undefined)             { fields.push(`gender = $${i++}`);             values.push(data.gender); }
   if (data.photo_url !== undefined)          { fields.push(`photo_url = $${i++}`);          values.push(data.photo_url); }
+  if (data.suppress_early_routine_confirmation !== undefined) {
+    fields.push(`suppress_early_routine_confirmation = $${i++}`);
+    values.push(Boolean(data.suppress_early_routine_confirmation));
+  }
 
   if (fields.length === 0) throw new AppError('VALIDATION_ERROR', 'No fields to update', 422);
 

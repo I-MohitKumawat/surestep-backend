@@ -160,17 +160,24 @@ async function evaluateAwareness(patientId, lat, lng, speed_kmh, accuracy_m, bat
     catch (err) {
         console.warn('[awareness] routine materialization failed:', err);
     }
-    const occurrences = await config_1.default.query(`SELECT ro.status, rd.category, ro.scheduled_time
+    const occurrences = await config_1.default.query(`SELECT ro.status, rd.category, rd.is_optional, ro.scheduled_time
      FROM routine_occurrences ro
      JOIN routine_definitions rd ON ro.routine_id = rd.id
-     WHERE ro.patient_id = $1 AND ro.scheduled_date = CURRENT_DATE`, [patientId]);
+     WHERE ro.patient_id = $1
+       AND ro.status <> 'CANCELLED'
+       AND ro.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(rd.schedule_timezone, ''), 'Asia/Kolkata'))::date`, [patientId]);
+    // Required routines & activities (!is_optional) drive completion progress (`ALL_DONE`/`BEHIND`).
+    // Optional routines/activities never reduce required completion progress or mark the day behind.
+    // Missed non-medication activities never produce `MISSED_CRITICAL` or safety incidents.
+    const requiredOccurrences = occurrences.rows.filter((o) => !o.is_optional);
     let routine_state = 'ON_TRACK';
-    if (occurrences.rows.length > 0 && occurrences.rows.every((o) => o.status === 'COMPLETED')) {
+    if (requiredOccurrences.length > 0 &&
+        requiredOccurrences.every((o) => o.status === 'COMPLETED')) {
         routine_state = 'ALL_DONE';
     }
-    else {
-        const missedCritical = occurrences.rows.some((o) => o.status === 'OVERDUE' && o.category === 'MEDICATION');
-        const anyBehind = occurrences.rows.some((o) => o.status === 'ONGOING' || o.status === 'OVERDUE');
+    else if (requiredOccurrences.length > 0) {
+        const missedCritical = requiredOccurrences.some((o) => o.status === 'OVERDUE' && o.category === 'MEDICATION');
+        const anyBehind = requiredOccurrences.some((o) => o.status === 'ONGOING' || o.status === 'OVERDUE');
         if (missedCritical)
             routine_state = 'MISSED_CRITICAL';
         else if (anyBehind)

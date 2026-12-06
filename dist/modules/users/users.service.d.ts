@@ -7,6 +7,7 @@ export declare function updateMe(userId: string, data: {
     date_of_birth?: string;
     gender?: string;
     photo_url?: string;
+    suppress_early_routine_confirmation?: boolean;
 }): Promise<User>;
 export declare function upsertPatientProfile(userId: string, data: any): Promise<{
     onboarding_complete: boolean;

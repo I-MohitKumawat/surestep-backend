@@ -160,21 +160,31 @@ export async function evaluateAwareness(
   }
 
   const occurrences = await pool.query(
-    `SELECT ro.status, rd.category, ro.scheduled_time
+    `SELECT ro.status, rd.category, rd.is_optional, ro.scheduled_time
      FROM routine_occurrences ro
      JOIN routine_definitions rd ON ro.routine_id = rd.id
-     WHERE ro.patient_id = $1 AND ro.scheduled_date = CURRENT_DATE`,
+     WHERE ro.patient_id = $1
+       AND ro.status <> 'CANCELLED'
+       AND ro.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(rd.schedule_timezone, ''), 'Asia/Kolkata'))::date`,
     [patientId],
   );
 
+  // Required routines & activities (!is_optional) drive completion progress (`ALL_DONE`/`BEHIND`).
+  // Optional routines/activities never reduce required completion progress or mark the day behind.
+  // Missed non-medication activities never produce `MISSED_CRITICAL` or safety incidents.
+  const requiredOccurrences = occurrences.rows.filter((o: any) => !o.is_optional);
+
   let routine_state = 'ON_TRACK';
-  if (occurrences.rows.length > 0 && occurrences.rows.every((o: any) => o.status === 'COMPLETED')) {
+  if (
+    requiredOccurrences.length > 0 &&
+    requiredOccurrences.every((o: any) => o.status === 'COMPLETED')
+  ) {
     routine_state = 'ALL_DONE';
-  } else {
-    const missedCritical = occurrences.rows.some(
+  } else if (requiredOccurrences.length > 0) {
+    const missedCritical = requiredOccurrences.some(
       (o: any) => o.status === 'OVERDUE' && o.category === 'MEDICATION',
     );
-    const anyBehind = occurrences.rows.some(
+    const anyBehind = requiredOccurrences.some(
       (o: any) => o.status === 'ONGOING' || o.status === 'OVERDUE',
     );
 

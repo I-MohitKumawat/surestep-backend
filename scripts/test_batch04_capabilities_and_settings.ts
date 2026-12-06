@@ -577,6 +577,26 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     return { rows: occ ? [{ ...occ, title: 'Morning Pill', category: 'MEDICATION', schedule_pattern: { frequency: 'DAILY', times: ['09:00'] }, is_active: true }] : [] };
   }
   if (sql.startsWith('INSERT INTO routine_completions')) return { rows: [{ id: crypto.randomUUID() }] };
+  if (sql.includes('FROM routine_completion_events')) {
+    return { rows: [] };
+  }
+  if (sql.startsWith('INSERT INTO routine_completion_events')) {
+    return {
+      rows: [{
+        id: crypto.randomUUID(),
+        occurrence_id: params[0],
+        routine_id: params[1],
+        patient_id: params[2],
+        event_type: 'COMPLETED',
+        actor_id: params[3],
+        actor_role: params[4],
+        completion_source: params[5],
+        reason: params[6],
+        client_op_id: params[7] ?? null,
+        occurred_at: new Date().toISOString(),
+      }],
+    };
+  }
   if (sql.startsWith("UPDATE routine_occurrences SET status = 'COMPLETED'")) {
     const occ = store.occurrences.find((o) => o.id === params[0]);
     if (occ) occ.status = 'COMPLETED';

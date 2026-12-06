@@ -18,7 +18,16 @@ const UpdateMeSchema = z.object({
   date_of_birth: z.string().optional(),
   gender: z.string().max(20).optional(),
   photo_url: z.string().optional(),
+  suppress_early_routine_confirmation: z.boolean().optional(),
+  suppressEarlyRoutineConfirmation: z.boolean().optional(),
 });
+
+const UpdateMyPreferencesSchema = z
+  .object({
+    suppress_early_routine_confirmation: z.boolean().optional(),
+    suppressEarlyRoutineConfirmation: z.boolean().optional(),
+  })
+  .strict();
 
 export async function getMe(req: Request, res: Response) {
   const result = await svc.getMe(req.user!.id);
@@ -31,8 +40,44 @@ export async function updateMe(req: Request, res: Response) {
     const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Validation failed';
     throw new AppError('VALIDATION_ERROR', message, 422);
   }
-  const user = await svc.updateMe(req.user!.id, parsed.data);
-  ok(res, { user });
+  const {
+    suppressEarlyRoutineConfirmation,
+    suppress_early_routine_confirmation,
+    ...rest
+  } = parsed.data;
+  const suppressEarly =
+    suppress_early_routine_confirmation ?? suppressEarlyRoutineConfirmation;
+  const user = await svc.updateMe(req.user!.id, {
+    ...rest,
+    ...(suppressEarly !== undefined ? { suppress_early_routine_confirmation: suppressEarly } : {}),
+  });
+  ok(res, {
+    user,
+    preferences: {
+      suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+    },
+  });
+}
+
+export async function updateMyPreferences(req: Request, res: Response) {
+  const parsed = UpdateMyPreferencesSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid preferences payload';
+    throw new AppError('VALIDATION_ERROR', message, 422);
+  }
+  const suppressEarly =
+    parsed.data.suppress_early_routine_confirmation ?? parsed.data.suppressEarlyRoutineConfirmation;
+  if (suppressEarly === undefined) {
+    throw new AppError('VALIDATION_ERROR', 'No user preference provided', 422);
+  }
+  const user = await svc.updateMe(req.user!.id, {
+    suppress_early_routine_confirmation: suppressEarly,
+  });
+  ok(res, {
+    preferences: {
+      suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+    },
+  });
 }
 
 // ─── Patient Profile ─────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 export declare function getMe(req: Request, res: Response): Promise<void>;
 export declare function updateMe(req: Request, res: Response): Promise<void>;
+export declare function updateMyPreferences(req: Request, res: Response): Promise<void>;
 export declare const UpsertPatientProfileSchema: z.ZodObject<{
     name: z.ZodOptional<z.ZodString>;
     date_of_birth: z.ZodOptional<z.ZodNullable<z.ZodString>>;

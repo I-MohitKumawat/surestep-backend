@@ -190,7 +190,7 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     return { rows: [], rowCount: 0 };
   }
 
-  if (sql.startsWith("UPDATE routine_occurrences SET status = 'ONGOING'")) {
+  if (sql.startsWith("UPDATE routine_occurrences o SET status = 'ONGOING'")) {
     return { rows: [], rowCount: 0 };
   }
   if (sql.startsWith("UPDATE routine_occurrences o SET status = 'OVERDUE'")) {
@@ -256,6 +256,10 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     return { rows: [rec] };
   }
 
+  if (sql.startsWith('INSERT INTO routine_completion_events')) {
+    return { rows: [{ id: 'evt-1', occurred_at: new Date().toISOString() }] };
+  }
+
   throw new Error(`Unhandled SQL in Batch 01 test mock: ${sql}`);
 }
 
@@ -314,8 +318,8 @@ async function run() {
       'Instruction photoUrl hydrated strictly per patient',
     );
     assert.ok(
-      state.observedSqlQueries.some((q) => q.includes("AT TIME ZONE 'Asia/Kolkata'")),
-      'Backend queries use explicit Asia/Kolkata timezone rather than raw UTC CURRENT_DATE',
+      state.observedSqlQueries.some((q) => q.includes('AT TIME ZONE') && !/\bCURRENT_DATE\b/.test(q)),
+      'Backend queries use explicit AT TIME ZONE rather than raw UTC CURRENT_DATE',
     );
     console.log('  ✓ [PASS] 1. Occurrence retrieval, ordering, media URL hydration & IST timezone SQL verified');
 

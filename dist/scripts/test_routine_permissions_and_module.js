@@ -293,13 +293,17 @@ async function handleQuery(sqlRaw, params = []) {
     }
     // Routine Definitions & Occurrences SQL simulation for AuthoritativeRoutinesService
     if (sql.startsWith("INSERT INTO routine_definitions")) {
-        const [patientId, title, category, description, instructionsJson, notes, patternJson, createdBy] = params;
+        const [patientId, title, category, categoryLabel, linkedActivityId, isOptional, scheduleTimezone, description, instructionsJson, notes, patternJson, createdBy,] = params;
         const now = new Date().toISOString();
         const def = {
             id: `rtn-${defCounter++}`,
             patient_id: patientId,
             title,
             category,
+            category_label: categoryLabel ?? null,
+            linked_activity_id: linkedActivityId ?? null,
+            is_optional: Boolean(isOptional),
+            schedule_timezone: scheduleTimezone || 'Asia/Kolkata',
             description,
             instructions: instructionsJson ? JSON.parse(instructionsJson) : null,
             notes: notes ?? null,
@@ -324,12 +328,16 @@ async function handleQuery(sqlRaw, params = []) {
         return { rows };
     }
     if (sql.startsWith("UPDATE routine_definitions SET title = $1")) {
-        const [title, category, desc, instJson, notes, patternJson, isActive, routineId, patientId] = params;
+        const [title, category, categoryLabel, linkedActivityId, isOptional, scheduleTimezone, desc, instJson, notes, patternJson, isActive, routineId, patientId,] = params;
         const def = state.definitions.find((d) => d.id === routineId && d.patient_id === patientId);
         if (!def)
             return { rows: [] };
         def.title = title;
         def.category = category;
+        def.category_label = categoryLabel ?? null;
+        def.linked_activity_id = linkedActivityId ?? null;
+        def.is_optional = Boolean(isOptional);
+        def.schedule_timezone = scheduleTimezone || 'Asia/Kolkata';
         def.description = desc;
         def.instructions = instJson ? JSON.parse(instJson) : null;
         def.notes = notes;
@@ -397,8 +405,8 @@ async function handleQuery(sqlRaw, params = []) {
         }
         return { rows: [], rowCount: count };
     }
-    if (sql.startsWith("UPDATE routine_occurrences SET status = 'ONGOING'")) {
-        const patientId = params[0];
+    if (sql.startsWith("UPDATE routine_occurrences o SET status = 'ONGOING'")) {
+        const patientId = params[1];
         const now = new Date();
         const today = now.toISOString().slice(0, 10);
         const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -416,7 +424,7 @@ async function handleQuery(sqlRaw, params = []) {
         return { rows: [], rowCount: started };
     }
     if (sql.startsWith("UPDATE routine_occurrences o SET status = 'OVERDUE'")) {
-        const patientId = params[0];
+        const patientId = params[1];
         const now = new Date();
         const today = now.toISOString().slice(0, 10);
         const nowTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -439,7 +447,7 @@ async function handleQuery(sqlRaw, params = []) {
         return { rows: [], rowCount: overdue };
     }
     // CareCircle notification lookups inside notifyPermissionsChanged
-    if (sql.includes("SELECT user_id FROM care_circle_members WHERE circle_id = $1") || sql.includes("INSERT INTO notifications")) {
+    if (sql.includes("SELECT user_id FROM care_circle_members WHERE circle_id = $1") || sql.includes("INSERT INTO notifications") || sql.startsWith("INSERT INTO routine_completion_events")) {
         return { rows: [] };
     }
     throw new Error(`Unexpected SQL in mock pool: ${sql}`);
