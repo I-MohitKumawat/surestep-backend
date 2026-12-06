@@ -103,8 +103,14 @@ async function myFamily(req, res) {
     (0, response_1.ok)(res, { family });
 }
 async function searchCaregivers(req, res) {
-    const query = req.query.query || '';
-    const caregivers = await svc.searchCaregivers(req.user.id, query);
+    const query = typeof req.query.query === 'string' ? req.query.query : '';
+    const targetPatientId = typeof req.query.targetPatientId === 'string' && req.query.targetPatientId.trim()
+        ? req.query.targetPatientId.trim()
+        : undefined;
+    if (targetPatientId && !UuidSchema.safeParse(targetPatientId).success) {
+        throw new AppError_1.AppError('VALIDATION_ERROR', 'targetPatientId must be a valid UUID', 422);
+    }
+    const caregivers = await svc.searchCaregivers(req.user.id, query, targetPatientId);
     (0, response_1.ok)(res, { caregivers });
 }
 //# sourceMappingURL=relationships.controller.js.map

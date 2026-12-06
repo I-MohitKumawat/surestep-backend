@@ -6,12 +6,14 @@ import {
   text,
   boolean,
   integer,
+  smallint,
   numeric,
   date,
   time,
   timestamp,
   jsonb,
   doublePrecision,
+  primaryKey,
   customType,
 } from 'drizzle-orm/pg-core';
 
@@ -113,6 +115,13 @@ export const caregiverProfiles = pgTable('caregiver_profiles', {
   serviceCity: varchar('service_city', { length: 100 }),
   verificationStatus: varchar('verification_status', { length: 30 }).notNull().default('UNVERIFIED'),
   verificationNotes: text('verification_notes'),
+  headline: varchar('headline', { length: 140 }),
+  transportationMode: varchar('transportation_mode', { length: 30 }),
+  directoryVisibleConsent: boolean('directory_visible_consent').notNull().default(false),
+  directoryConsentAt: timestamp('directory_consent_at', { withTimezone: true }),
+  availabilityStatus: varchar('availability_status', { length: 20 }),
+  scheduleTimezone: varchar('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+  publicationReviewStatus: varchar('publication_review_status', { length: 30 }).notNull().default('ACTIVE'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -484,6 +493,112 @@ export type NewActivityAttempt = typeof activityAttempts.$inferInsert;
 
 export type PatientMediaAsset = typeof patientMediaAssets.$inferSelect;
 export type NewPatientMediaAsset = typeof patientMediaAssets.$inferInsert;
+
+// ─── Marketplace CG-01 Tables (Migration 032) ─────────────────────────────────
+export const caregiverServices = pgTable('caregiver_services', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  caregiverId: uuid('caregiver_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  title: varchar('title', { length: 120 }),
+  serviceRole: varchar('service_role', { length: 50 }),
+  summary: varchar('summary', { length: 600 }),
+  capabilities: text('capabilities').array().notNull().default([]),
+  specializations: text('specializations').array().notNull().default([]),
+  scheduleTypes: text('schedule_types').array().notNull().default([]),
+  supportedShifts: text('supported_shifts').array().notNull().default([]),
+  rateType: varchar('rate_type', { length: 10 }),
+  rateAmountInr: numeric('rate_amount_inr', { precision: 10, scale: 2 }),
+  secondaryRateType: varchar('secondary_rate_type', { length: 10 }),
+  secondaryRateAmountInr: numeric('secondary_rate_amount_inr', { precision: 10, scale: 2 }),
+  serviceCity: varchar('service_city', { length: 100 }),
+  serviceRadiusKm: integer('service_radius_km'),
+  isPublished: boolean('is_published').notNull().default(false),
+  publishedAt: timestamp('published_at', { withTimezone: true }),
+  publicationReviewStatus: varchar('publication_review_status', { length: 30 }).notNull().default('PENDING_AUTO_CHECK'),
+  archivedAt: timestamp('archived_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const caregiverAvailabilitySlots = pgTable('caregiver_availability_slots', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  caregiverId: uuid('caregiver_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  dayOfWeek: smallint('day_of_week').notNull(),
+  shiftCode: varchar('shift_code', { length: 30 }).notNull(),
+  startTimeLocal: time('start_time_local'),
+  endTimeLocal: time('end_time_local'),
+  spansMidnight: boolean('spans_midnight').notNull().default(false),
+  timezone: varchar('timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const careRequirements = pgTable('care_requirements', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  circleId: uuid('circle_id').references(() => careCircles.id, { onDelete: 'set null' }),
+  postedBy: uuid('posted_by').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  title: varchar('title', { length: 140 }),
+  careSummary: varchar('care_summary', { length: 1000 }),
+  city: varchar('city', { length: 100 }),
+  generalArea: varchar('general_area', { length: 100 }),
+  preferredRole: varchar('preferred_role', { length: 50 }),
+  dementiaExperienceRequired: boolean('dementia_experience_required').notNull().default(false),
+  supportNeeds: text('support_needs').array().notNull().default([]),
+  scheduleType: varchar('schedule_type', { length: 20 }),
+  requestedShifts: text('requested_shifts').array(),
+  daysOfWeek: integer('days_of_week').array(),
+  startDate: date('start_date'),
+  endDate: date('end_date'),
+  scheduleTimezone: varchar('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+  requiredCapabilities: text('required_capabilities').array().notNull().default([]),
+  preferredLanguages: text('preferred_languages').array().notNull().default([]),
+  budgetType: varchar('budget_type', { length: 10 }),
+  budgetMinInr: numeric('budget_min_inr', { precision: 10, scale: 2 }),
+  budgetMaxInr: numeric('budget_max_inr', { precision: 10, scale: 2 }),
+  status: varchar('status', { length: 20 }).notNull().default('DRAFT'),
+  publicVisibilityConsent: boolean('public_visibility_consent').notNull().default(false),
+  consentGrantedAt: timestamp('consent_granted_at', { withTimezone: true }),
+  publicationReviewStatus: varchar('publication_review_status', { length: 30 }).notNull().default('PENDING_AUTO_CHECK'),
+  closedReason: varchar('closed_reason', { length: 64 }),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const savedOpportunities = pgTable('saved_opportunities', {
+  caregiverId: uuid('caregiver_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  requirementId: uuid('requirement_id').notNull().references(() => careRequirements.id, { onDelete: 'cascade' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.caregiverId, t.requirementId] }),
+}));
+
+export const marketplaceReports = pgTable('marketplace_reports', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  reporterId: uuid('reporter_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  targetType: varchar('target_type', { length: 30 }).notNull(),
+  targetId: uuid('target_id').notNull(),
+  reasonCode: varchar('reason_code', { length: 40 }).notNull(),
+  details: varchar('details', { length: 500 }),
+  status: varchar('status', { length: 20 }).notNull().default('OPEN'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export type CaregiverService = typeof caregiverServices.$inferSelect;
+export type NewCaregiverService = typeof caregiverServices.$inferInsert;
+
+export type CaregiverAvailabilitySlot = typeof caregiverAvailabilitySlots.$inferSelect;
+export type NewCaregiverAvailabilitySlot = typeof caregiverAvailabilitySlots.$inferInsert;
+
+export type CareRequirement = typeof careRequirements.$inferSelect;
+export type NewCareRequirement = typeof careRequirements.$inferInsert;
+
+export type SavedOpportunity = typeof savedOpportunities.$inferSelect;
+export type NewSavedOpportunity = typeof savedOpportunities.$inferInsert;
+
+export type MarketplaceReport = typeof marketplaceReports.$inferSelect;
+export type NewMarketplaceReport = typeof marketplaceReports.$inferInsert;
 
 
 

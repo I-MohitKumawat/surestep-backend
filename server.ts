@@ -32,6 +32,8 @@ import discoveryRouter     from './modules/discovery/discovery.router';
 import careRequestsRouter  from './modules/care-requests/care-requests.router';
 import careCirclesRouter       from './modules/care-circles/care-circles.router';
 import memoriesRouter          from './modules/memories/memories.router';
+import caregiverMarketplaceRouter from './modules/marketplace/caregiverMarketplace.router';
+import marketplaceRouter       from './modules/marketplace/marketplace.router';
 import path                from 'path';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
@@ -377,6 +379,8 @@ app.use(`${api}/assessments`,   assessmentRouter);
 app.use(`${api}/care-plans`,    carePlanRouter);
 app.use(`${api}/care/discovery`, discoveryRouter);
 app.use(`${api}/care-requests`,  careRequestsRouter);
+app.use(`${api}/caregiver`,      caregiverMarketplaceRouter);
+app.use(`${api}/marketplace`,    marketplaceRouter);
 app.use(`${api}/care-circles`,        careCirclesRouter);
 app.use(api,                          memoriesRouter);
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {

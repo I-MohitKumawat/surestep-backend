@@ -5,16 +5,20 @@ import { requireActivePatientAssignment } from '../../shared/middleware/careCirc
 import { asyncHandler } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
 import pool from '../../db/config';
-import * as ctrl from './assessment.controller';
 
 const router = Router();
 router.use(authenticate);
 
-/**
- * Resolve the assessment's Patient before applying the canonical
- * resource-aware patient authorization policy. Assessment UUIDs are never
- * treated as authorization.
- */
+const deprecatedAssessmentHandler = (_req: Request, _res: Response, next: NextFunction): void => {
+  next(
+    new AppError(
+      'ENDPOINT_DEPRECATED',
+      'Clinical care assessment endpoints are disabled. Historical records remain preserved in the database.',
+      410,
+    ),
+  );
+};
+
 async function requireAssessmentPatientAccess(
   req: Request,
   _res: Response,
@@ -36,30 +40,15 @@ async function requireAssessmentPatientAccess(
   }
 }
 
-// Save progress or submit final assessment
-router.post('/patient/:patientId',
-  requireRoles('CAREGIVER'),
-  requireRelationship(),
-  asyncHandler(ctrl.save),
-);
-
-// Get latest assessment
-router.get('/patient/:patientId',
-  requireRelationship(),
-  asyncHandler(ctrl.getLatest),
-);
-
-// Get historical versions
-router.get('/patient/:patientId/history',
-  requireRelationship(),
-  asyncHandler(ctrl.getHistory),
-);
-
-// Get specific assessment version by ID (resource-aware authorization)
-router.get('/:id',
-  requireAssessmentPatientAccess,
-  requireActivePatientAssignment('patientId'),
-  asyncHandler(ctrl.getById),
-);
+router.post('/patient/:patientId', requireRoles('CAREGIVER'), requireRelationship(), deprecatedAssessmentHandler);
+router.get('/patient/:patientId', requireRelationship(), deprecatedAssessmentHandler);
+router.get('/patient/:patientId/history', requireRelationship(), deprecatedAssessmentHandler);
+router.get('/:id', requireAssessmentPatientAccess, requireActivePatientAssignment('patientId'), asyncHandler(async (_req: Request, _res: Response) => {
+  throw new AppError(
+    'ENDPOINT_DEPRECATED',
+    'Clinical care assessment endpoints are disabled. Historical records remain preserved in the database.',
+    410,
+  );
+}));
 
 export default router;

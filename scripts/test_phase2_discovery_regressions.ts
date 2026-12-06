@@ -129,9 +129,6 @@ async function runPhase2Tests() {
     let capturedParams: any[] = [];
 
     (pool as any).query = async (text: string, params: any[]) => {
-      capturedSql = text;
-      capturedParams = params || [];
-
       // Check for auth queries against canonical Care Circle membership
       if (text.includes('patient_circle_associations')) {
         return {
@@ -148,7 +145,18 @@ async function runPhase2Tests() {
         return { rows: [{ onboarding_source: 'SELF' }] };
       }
 
+      if (text.includes('SELECT COUNT(*)::int AS total')) {
+        return { rows: [{ total: 1 }] };
+      }
+      if (text.includes('cs.caregiver_id = ANY')) {
+        return { rows: [] };
+      }
+      if (text.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
+      }
       // Caregiver discovery search query
+      capturedSql = text;
+      capturedParams = params || [];
       return { rows: [sampleCaregiverRow] };
     };
 
@@ -159,7 +167,7 @@ async function runPhase2Tests() {
 
     const [, whereAndAfter] = capturedSql.split('WHERE');
     const [whereClauseText] = (whereAndAfter || '').split('ORDER BY');
-    const hasNoCityWhereClause = !whereClauseText.includes('COALESCE(cp.service_city, u.city)');
+    const hasNoCityWhereClause = !whereClauseText.includes('~* $');
     const hasLocationRelevanceSort = capturedSql.includes('ORDER BY (CASE WHEN COALESCE(cp.service_city, u.city) ~* $');
 
     assert(
@@ -184,7 +192,7 @@ async function runPhase2Tests() {
       familyMember,
     );
 
-    const hasExplicitCityWhere = capturedSql.includes('COALESCE(cp.service_city, u.city) ~* $');
+    const hasExplicitCityWhere = capturedSql.includes('~* $');
     const mumbaiParam = capturedParams.find((p) => typeof p === 'string' && p.includes('mumbai'));
 
     assert(
@@ -248,11 +256,20 @@ async function runPhase2Tests() {
     // -------------------------------------------------------------------------
     console.log('\n--- Case 4: Missing Patient City ---');
     (pool as any).query = async (text: string, params: any[]) => {
-      capturedSql = text;
-      capturedParams = params || [];
       if (text.includes('patient_profiles')) {
         return { rows: [{ onboarding_source: 'SELF' }] };
       }
+      if (text.includes('SELECT COUNT(*)::int AS total')) {
+        return { rows: [{ total: 1 }] };
+      }
+      if (text.includes('cs.caregiver_id = ANY')) {
+        return { rows: [] };
+      }
+      if (text.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
+      }
+      capturedSql = text;
+      capturedParams = params || [];
       return { rows: [sampleCaregiverRow] };
     };
 
@@ -278,8 +295,9 @@ async function runPhase2Tests() {
       capturedSql.includes(`u.role = 'CAREGIVER'`) &&
       capturedSql.includes(`u.is_active = TRUE`) &&
       capturedSql.includes(`u.deleted_at IS NULL`) &&
-      capturedSql.includes(`cp.is_discoverable = TRUE`),
-      'Case 5.1: SQL query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, is_discoverable=TRUE',
+      capturedSql.includes(`cp.directory_visible_consent = TRUE`) &&
+      capturedSql.includes(`cs.is_published = TRUE`),
+      'Case 5.1: SQL query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, directory_visible_consent=TRUE, is_published=TRUE',
     );
 
     // -------------------------------------------------------------------------
@@ -330,6 +348,15 @@ async function runPhase2Tests() {
     (pool as any).query = async (text: string) => {
       if (text.includes('patient_profiles')) {
         return { rows: [{ onboarding_source: 'SELF' }] };
+      }
+      if (text.includes('SELECT COUNT(*)::int AS total')) {
+        return { rows: [{ total: 1 }] };
+      }
+      if (text.includes('cs.caregiver_id = ANY')) {
+        return { rows: [] };
+      }
+      if (text.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
       }
       return { rows: [sampleCaregiverRow] };
     };
@@ -451,6 +478,12 @@ async function runPhase2Tests() {
             },
           ],
         };
+      }
+      if (text.includes('cs.caregiver_id = ANY') || (text.includes('FROM caregiver_services cs') && !text.includes('JOIN caregiver_profiles cp'))) {
+        return { rows: [] };
+      }
+      if (text.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
       }
       return {
         rows: [

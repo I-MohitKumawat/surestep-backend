@@ -9,6 +9,7 @@ const router = Router();
 router.use(authenticate);
 router.use(requireRoles('PATIENT', 'FAMILY'));
 
+router.get('/services', asyncHandler(ctrl.searchServices));
 router.get('/caregivers', asyncHandler(ctrl.searchCaregivers));
 router.get('/caregivers/:caregiverId', asyncHandler(ctrl.getCaregiverProfile));
 

@@ -41,6 +41,7 @@ const router = (0, express_1.Router)();
 // Discovery is an authenticated, patient/family-facing feature
 router.use(authenticate_1.authenticate);
 router.use((0, authenticate_1.requireRoles)('PATIENT', 'FAMILY'));
+router.get('/services', (0, response_1.asyncHandler)(ctrl.searchServices));
 router.get('/caregivers', (0, response_1.asyncHandler)(ctrl.searchCaregivers));
 router.get('/caregivers/:caregiverId', (0, response_1.asyncHandler)(ctrl.getCaregiverProfile));
 exports.default = router;

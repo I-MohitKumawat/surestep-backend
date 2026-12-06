@@ -7,6 +7,12 @@ import { DiscoveryQuerySchema } from './discovery.types';
 
 const CaregiverIdParamSchema = z.string().uuid({ message: 'Invalid caregiverId UUID format' });
 
+export async function searchServices(req: Request, res: Response): Promise<void> {
+  const queryParams = DiscoveryQuerySchema.parse(req.query);
+  const result = await svc.searchServices(queryParams, req.user!);
+  ok(res, result);
+}
+
 export async function searchCaregivers(req: Request, res: Response): Promise<void> {
   const queryParams = DiscoveryQuerySchema.parse(req.query);
   const result = await svc.searchCaregivers(queryParams, req.user!);

@@ -69,6 +69,8 @@ const discovery_router_1 = __importDefault(require("./modules/discovery/discover
 const care_requests_router_1 = __importDefault(require("./modules/care-requests/care-requests.router"));
 const care_circles_router_1 = __importDefault(require("./modules/care-circles/care-circles.router"));
 const memories_router_1 = __importDefault(require("./modules/memories/memories.router"));
+const caregiverMarketplace_router_1 = __importDefault(require("./modules/marketplace/caregiverMarketplace.router"));
+const marketplace_router_1 = __importDefault(require("./modules/marketplace/marketplace.router"));
 const path_1 = __importDefault(require("path"));
 // ─── App Setup ────────────────────────────────────────────────────────────────
 exports.app = (0, express_1.default)();
@@ -389,6 +391,8 @@ exports.app.use(`${api}/assessments`, assessment_router_1.default);
 exports.app.use(`${api}/care-plans`, careplan_router_1.default);
 exports.app.use(`${api}/care/discovery`, discovery_router_1.default);
 exports.app.use(`${api}/care-requests`, care_requests_router_1.default);
+exports.app.use(`${api}/caregiver`, caregiverMarketplace_router_1.default);
+exports.app.use(`${api}/marketplace`, marketplace_router_1.default);
 exports.app.use(`${api}/care-circles`, care_circles_router_1.default);
 exports.app.use(api, memories_router_1.default);
 exports.app.use('/uploads', express_1.default.static(path_1.default.join(process.cwd(), 'uploads'), {

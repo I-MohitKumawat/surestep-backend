@@ -17,24 +17,28 @@ export declare function getMyCircleCaregivers(familyUserId: string): Promise<any
  */
 export declare function getMyFamily(userId: string, role: string, requestedPatientId?: string): Promise<any[]>;
 /**
- * Caregiver discovery search. Delegates to the canonical discovery service;
- * phone/email are never exposed.
+ * Caregiver discovery search legacy alias. Delegates strictly to canonical discovery
+ * service (enforcing publication consent, published service presence, and allowlist DTO).
  */
-export declare function searchCaregivers(patientId: string, query: string): Promise<{
+export declare function searchCaregivers(requesterId: string, query: string, targetPatientId?: string): Promise<{
     id: string;
     name: string;
     photo_url: string | null;
+    headline: string | null;
     city: string | null;
     bio: string | null;
     years_of_experience: number;
     specializations: string[];
     languages_spoken: string[];
     availability_types: string[];
+    transportation_mode: "OWN_VEHICLE" | "PUBLIC_TRANSPORT" | "NONE" | null;
+    availability_status: "AVAILABLE" | "LIMITED" | "PAUSED" | null;
+    schedule_timezone: string;
     service_radius_km: number;
     hourly_rate_inr: number | null;
     daily_rate_inr: number | null;
-    rating: number | null;
-    rating_count: number;
     professional_role: string | null;
+    qualification_source: "SELF_REPORTED";
+    services: import("../marketplace/marketplace.types").CaregiverServicePublicDTO[];
 }[]>;
 //# sourceMappingURL=relationships.service.d.ts.map

@@ -622,8 +622,25 @@ export async function acceptCareRequest(
     if (maxPatients !== null && maxPatients !== undefined) {
       const countRes = await client.query(
         `SELECT (
-           (SELECT COUNT(*)::int FROM caregiver_relationships WHERE caregiver_id = $1 AND status IN ('ACTIVE', 'NOTICE_PERIOD')) +
-           (SELECT COUNT(*)::int FROM care_requests WHERE caregiver_id = $1 AND status = 'ACCEPTED')
+           (SELECT COUNT(*)::int FROM caregiver_relationships cr
+            JOIN care_circles cc ON cc.id = cr.circle_id
+            WHERE cr.caregiver_id = $1
+              AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+              AND cc.terminated_at IS NULL) +
+           (SELECT COUNT(*)::int FROM care_requests req
+            WHERE req.caregiver_id = $1
+              AND req.status = 'ACCEPTED'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM patient_assignments pa
+                JOIN caregiver_relationships cr2 ON cr2.id = pa.relationship_id
+                JOIN care_circles cc2 ON cc2.id = cr2.circle_id
+                WHERE cr2.caregiver_id = $1
+                  AND pa.patient_id = req.patient_id
+                  AND pa.is_active = TRUE
+                  AND cr2.status IN ('ACTIVE', 'NOTICE_PERIOD')
+                  AND cc2.terminated_at IS NULL
+              ))
          ) AS active_count`,
         [caregiverUser.id],
       );

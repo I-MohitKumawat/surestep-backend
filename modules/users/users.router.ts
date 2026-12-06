@@ -21,7 +21,9 @@ router.patch('/patient/capabilities', asyncHandler(ctrl.updatePatientCapabilitie
 router.get('/patient/:id', requireRelationship('id'), asyncHandler(ctrl.getPatientProfile));
 
 // Caregiver profile (public fields available, full profile requires relationship)
+router.get('/caregiver/me', asyncHandler(ctrl.getMyCaregiverProfile));
 router.put('/caregiver', asyncHandler(ctrl.upsertCaregiverProfile));
+router.patch('/caregiver/visibility', asyncHandler(ctrl.updateCaregiverVisibility));
 router.get('/caregiver/:id', asyncHandler(ctrl.getCaregiverProfile));
 
 // Family profile

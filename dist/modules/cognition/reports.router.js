@@ -47,7 +47,7 @@ router.use(authenticate_1.authenticate);
 // ─── Family Digest ────────────────────────────────────────────────────────────
 router.get('/family-digest/patient/:patientId', (0, authenticate_1.requireRoles)('FAMILY'), (0, requireRelationship_1.requireRelationship)('patientId'), (0, response_1.asyncHandler)(async (req, res) => {
     const { patientId } = req.params;
-    const [state, occurrences, lastAlert, recentSession] = await Promise.all([
+    const [state, occurrences, lastAlert] = await Promise.all([
         config_1.default.query('SELECT * FROM patient_states WHERE patient_id = $1', [patientId]),
         config_1.default.query(`SELECT status, COUNT(*) as count FROM routine_occurrences
          WHERE patient_id = $1 AND scheduled_date = CURRENT_DATE GROUP BY status`, [patientId]),
@@ -56,7 +56,6 @@ router.get('/family-digest/patient/:patientId', (0, authenticate_1.requireRoles)
          LEFT JOIN safe_zones sz ON sz.id = sa.safe_zone_id
          WHERE sa.patient_id = $1
          ORDER BY sa.triggered_at DESC LIMIT 1`, [patientId]),
-        config_1.default.query(`SELECT ca.* FROM cognitive_assessments ca WHERE patient_id = $1 ORDER BY period_start DESC LIMIT 1`, [patientId]),
     ]);
     const taskSummary = Object.fromEntries(occurrences.rows.map((r) => [r.status.toLowerCase(), parseInt(r.count)]));
     const rawLastAlert = lastAlert.rows[0] ?? null;
@@ -74,7 +73,7 @@ router.get('/family-digest/patient/:patientId', (0, authenticate_1.requireRoles)
             patient_state: state.rows[0] ?? null,
             today_tasks: taskSummary,
             last_alert: safeLastAlert,
-            latest_assessment: recentSession.rows[0] ?? null,
+            latest_assessment: null,
         },
     });
 }));

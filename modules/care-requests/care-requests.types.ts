@@ -27,7 +27,7 @@ export const CreateCareRequestSchema = z
     caregiverId: z.string().uuid({ message: 'Valid caregiverId UUID is required' }),
     scheduleType: z.enum(CARE_REQUEST_SCHEDULE_TYPES),
     requestedShifts: z.array(z.enum(CANONICAL_SHIFTS)).optional().nullable(),
-    daysOfWeek: z.array(z.number().int().min(0).max(7)).optional().nullable(),
+    daysOfWeek: z.array(z.number().int().min(0).max(6)).optional().nullable(),
     startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: 'startDate must be in YYYY-MM-DD format' }),
     endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: 'endDate must be in YYYY-MM-DD format' }).optional().nullable(),
     requestedCapabilities: z.array(z.enum(CANONICAL_CAPABILITIES)).optional().default([]),

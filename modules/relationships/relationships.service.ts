@@ -19,7 +19,7 @@ export async function getMyPatients(caregiverId: string) {
   const result = await pool.query(
     `SELECT u.id, u.name, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.phone,
             cr.id as relationship_id, 'CAREGIVER' as relationship_type,
-            cr.start_date as confirmed_at, cr.status as relationship_status,
+            cr.created_at as confirmed_at, cr.status as relationship_status,
             ps.location_state, ps.safety_state, ps.routine_state, ps.engagement_state,
             ps.last_ping_at, ps.sos_active, ps.computed_at,
             COALESCE(pp.location_sharing_enabled, TRUE) AS location_sharing_enabled,
@@ -222,16 +222,20 @@ export async function getMyFamily(
 }
 
 /**
- * Caregiver discovery search. Delegates to the canonical discovery service;
- * phone/email are never exposed.
+ * Caregiver discovery search legacy alias. Delegates strictly to canonical discovery
+ * service (enforcing publication consent, published service presence, and allowlist DTO).
  */
-export async function searchCaregivers(patientId: string, query: string) {
-  const userRes = await pool.query(`SELECT * FROM users WHERE id = $1`, [patientId]);
+export async function searchCaregivers(
+  requesterId: string,
+  query: string,
+  targetPatientId?: string,
+) {
+  const userRes = await pool.query(`SELECT * FROM users WHERE id = $1`, [requesterId]);
   const user = userRes.rows[0];
   if (!user) return [];
 
   const response = await discoveryService.searchCaregivers(
-    { query, limit: 50, page: 1, sortBy: 'newest' },
+    { query, targetPatientId, limit: 50, page: 1, sortBy: 'newest' },
     user,
   );
 
@@ -239,17 +243,21 @@ export async function searchCaregivers(patientId: string, query: string) {
     id: c.caregiverId,
     name: c.name,
     photo_url: c.photoUrl,
+    headline: c.headline,
     city: c.serviceCity,
     bio: c.bioSummary,
     years_of_experience: c.yearsOfExperience,
     specializations: c.specializations,
     languages_spoken: c.languagesSpoken,
     availability_types: c.availabilityTypes,
+    transportation_mode: c.transportationMode,
+    availability_status: c.availabilityStatus,
+    schedule_timezone: c.scheduleTimezone,
     service_radius_km: c.serviceRadiusKm,
     hourly_rate_inr: c.hourlyRateInr,
     daily_rate_inr: c.dailyRateInr,
-    rating: c.rating,
-    rating_count: c.ratingCount,
     professional_role: c.professionalRole,
+    qualification_source: c.qualificationSource,
+    services: c.services,
   }));
 }

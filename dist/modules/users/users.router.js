@@ -51,7 +51,9 @@ router.put('/patient', (0, response_1.asyncHandler)(ctrl.upsertPatientProfile));
 router.patch('/patient/capabilities', (0, response_1.asyncHandler)(ctrl.updatePatientCapabilities));
 router.get('/patient/:id', (0, requireRelationship_1.requireRelationship)('id'), (0, response_1.asyncHandler)(ctrl.getPatientProfile));
 // Caregiver profile (public fields available, full profile requires relationship)
+router.get('/caregiver/me', (0, response_1.asyncHandler)(ctrl.getMyCaregiverProfile));
 router.put('/caregiver', (0, response_1.asyncHandler)(ctrl.upsertCaregiverProfile));
+router.patch('/caregiver/visibility', (0, response_1.asyncHandler)(ctrl.updateCaregiverVisibility));
 router.get('/caregiver/:id', (0, response_1.asyncHandler)(ctrl.getCaregiverProfile));
 // Family profile
 router.put('/family', (0, response_1.asyncHandler)(ctrl.upsertFamilyProfile));

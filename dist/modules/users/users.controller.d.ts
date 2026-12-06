@@ -40,7 +40,9 @@ export declare const UpsertPatientProfileSchema: z.ZodObject<{
 export declare function upsertPatientProfile(req: Request, res: Response): Promise<void>;
 export declare function updatePatientCapabilities(req: Request, res: Response): Promise<void>;
 export declare function getPatientProfile(req: Request, res: Response): Promise<void>;
+export declare function getMyCaregiverProfile(req: Request, res: Response): Promise<void>;
 export declare function upsertCaregiverProfile(req: Request, res: Response): Promise<void>;
+export declare function updateCaregiverVisibility(req: Request, res: Response): Promise<void>;
 export declare function getCaregiverProfile(req: Request, res: Response): Promise<void>;
 export declare function upsertFamilyProfile(req: Request, res: Response): Promise<void>;
 export declare function deleteMe(req: Request, res: Response): Promise<void>;

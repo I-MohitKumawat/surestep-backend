@@ -87,7 +87,14 @@ export async function myFamily(req: Request, res: Response) {
 }
 
 export async function searchCaregivers(req: Request, res: Response) {
-  const query = (req.query.query as string) || '';
-  const caregivers = await svc.searchCaregivers(req.user!.id, query);
+  const query = typeof req.query.query === 'string' ? req.query.query : '';
+  const targetPatientId =
+    typeof req.query.targetPatientId === 'string' && req.query.targetPatientId.trim()
+      ? req.query.targetPatientId.trim()
+      : undefined;
+  if (targetPatientId && !UuidSchema.safeParse(targetPatientId).success) {
+    throw new AppError('VALIDATION_ERROR', 'targetPatientId must be a valid UUID', 422);
+  }
+  const caregivers = await svc.searchCaregivers(req.user!.id, query, targetPatientId);
   ok(res, { caregivers });
 }

@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.patientMediaAssets = exports.activityAttempts = exports.memoryViewMarkers = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.patientCapabilityAuditLogs = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
+exports.marketplaceReports = exports.savedOpportunities = exports.careRequirements = exports.caregiverAvailabilitySlots = exports.caregiverServices = exports.patientMediaAssets = exports.activityAttempts = exports.memoryViewMarkers = exports.memories = exports.safetyAlertResponses = exports.safetyAlerts = exports.locationObservations = exports.safeZoneMonitors = exports.safeZones = exports.routineCompletions = exports.routineOccurrences = exports.routineDefinitions = exports.patientAssignments = exports.caregiverRelationships = exports.patientCapabilityAuditLogs = exports.circleJoinRequests = exports.circleInvitations = exports.patientCircleAssociations = exports.circlePermissions = exports.careCircleMembers = exports.careCircles = exports.notificationLogs = exports.careRequests = exports.familyProfiles = exports.caregiverProfiles = exports.patientProfiles = exports.deviceRegistry = exports.users = void 0;
 const drizzle_orm_1 = require("drizzle-orm");
 const pg_core_1 = require("drizzle-orm/pg-core");
 const bytea = (0, pg_core_1.customType)({
@@ -97,6 +97,13 @@ exports.caregiverProfiles = (0, pg_core_1.pgTable)('caregiver_profiles', {
     serviceCity: (0, pg_core_1.varchar)('service_city', { length: 100 }),
     verificationStatus: (0, pg_core_1.varchar)('verification_status', { length: 30 }).notNull().default('UNVERIFIED'),
     verificationNotes: (0, pg_core_1.text)('verification_notes'),
+    headline: (0, pg_core_1.varchar)('headline', { length: 140 }),
+    transportationMode: (0, pg_core_1.varchar)('transportation_mode', { length: 30 }),
+    directoryVisibleConsent: (0, pg_core_1.boolean)('directory_visible_consent').notNull().default(false),
+    directoryConsentAt: (0, pg_core_1.timestamp)('directory_consent_at', { withTimezone: true }),
+    availabilityStatus: (0, pg_core_1.varchar)('availability_status', { length: 20 }),
+    scheduleTimezone: (0, pg_core_1.varchar)('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+    publicationReviewStatus: (0, pg_core_1.varchar)('publication_review_status', { length: 30 }).notNull().default('ACTIVE'),
     updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 // ─── Family Profiles ─────────────────────────────────────────────────────────
@@ -384,5 +391,91 @@ exports.patientMediaAssets = (0, pg_core_1.pgTable)('patient_media_assets', {
     contentBytes: bytea('content_bytes'),
     createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
     deletedAt: (0, pg_core_1.timestamp)('deleted_at', { withTimezone: true }),
+});
+// ─── Marketplace CG-01 Tables (Migration 032) ─────────────────────────────────
+exports.caregiverServices = (0, pg_core_1.pgTable)('caregiver_services', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    caregiverId: (0, pg_core_1.uuid)('caregiver_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    title: (0, pg_core_1.varchar)('title', { length: 120 }),
+    serviceRole: (0, pg_core_1.varchar)('service_role', { length: 50 }),
+    summary: (0, pg_core_1.varchar)('summary', { length: 600 }),
+    capabilities: (0, pg_core_1.text)('capabilities').array().notNull().default([]),
+    specializations: (0, pg_core_1.text)('specializations').array().notNull().default([]),
+    scheduleTypes: (0, pg_core_1.text)('schedule_types').array().notNull().default([]),
+    supportedShifts: (0, pg_core_1.text)('supported_shifts').array().notNull().default([]),
+    rateType: (0, pg_core_1.varchar)('rate_type', { length: 10 }),
+    rateAmountInr: (0, pg_core_1.numeric)('rate_amount_inr', { precision: 10, scale: 2 }),
+    secondaryRateType: (0, pg_core_1.varchar)('secondary_rate_type', { length: 10 }),
+    secondaryRateAmountInr: (0, pg_core_1.numeric)('secondary_rate_amount_inr', { precision: 10, scale: 2 }),
+    serviceCity: (0, pg_core_1.varchar)('service_city', { length: 100 }),
+    serviceRadiusKm: (0, pg_core_1.integer)('service_radius_km'),
+    isPublished: (0, pg_core_1.boolean)('is_published').notNull().default(false),
+    publishedAt: (0, pg_core_1.timestamp)('published_at', { withTimezone: true }),
+    publicationReviewStatus: (0, pg_core_1.varchar)('publication_review_status', { length: 30 }).notNull().default('PENDING_AUTO_CHECK'),
+    archivedAt: (0, pg_core_1.timestamp)('archived_at', { withTimezone: true }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+exports.caregiverAvailabilitySlots = (0, pg_core_1.pgTable)('caregiver_availability_slots', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    caregiverId: (0, pg_core_1.uuid)('caregiver_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    dayOfWeek: (0, pg_core_1.smallint)('day_of_week').notNull(),
+    shiftCode: (0, pg_core_1.varchar)('shift_code', { length: 30 }).notNull(),
+    startTimeLocal: (0, pg_core_1.time)('start_time_local'),
+    endTimeLocal: (0, pg_core_1.time)('end_time_local'),
+    spansMidnight: (0, pg_core_1.boolean)('spans_midnight').notNull().default(false),
+    timezone: (0, pg_core_1.varchar)('timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+    isActive: (0, pg_core_1.boolean)('is_active').notNull().default(true),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+exports.careRequirements = (0, pg_core_1.pgTable)('care_requirements', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    patientId: (0, pg_core_1.uuid)('patient_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    circleId: (0, pg_core_1.uuid)('circle_id').references(() => exports.careCircles.id, { onDelete: 'set null' }),
+    postedBy: (0, pg_core_1.uuid)('posted_by').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    title: (0, pg_core_1.varchar)('title', { length: 140 }),
+    careSummary: (0, pg_core_1.varchar)('care_summary', { length: 1000 }),
+    city: (0, pg_core_1.varchar)('city', { length: 100 }),
+    generalArea: (0, pg_core_1.varchar)('general_area', { length: 100 }),
+    preferredRole: (0, pg_core_1.varchar)('preferred_role', { length: 50 }),
+    dementiaExperienceRequired: (0, pg_core_1.boolean)('dementia_experience_required').notNull().default(false),
+    supportNeeds: (0, pg_core_1.text)('support_needs').array().notNull().default([]),
+    scheduleType: (0, pg_core_1.varchar)('schedule_type', { length: 20 }),
+    requestedShifts: (0, pg_core_1.text)('requested_shifts').array(),
+    daysOfWeek: (0, pg_core_1.integer)('days_of_week').array(),
+    startDate: (0, pg_core_1.date)('start_date'),
+    endDate: (0, pg_core_1.date)('end_date'),
+    scheduleTimezone: (0, pg_core_1.varchar)('schedule_timezone', { length: 64 }).notNull().default('Asia/Kolkata'),
+    requiredCapabilities: (0, pg_core_1.text)('required_capabilities').array().notNull().default([]),
+    preferredLanguages: (0, pg_core_1.text)('preferred_languages').array().notNull().default([]),
+    budgetType: (0, pg_core_1.varchar)('budget_type', { length: 10 }),
+    budgetMinInr: (0, pg_core_1.numeric)('budget_min_inr', { precision: 10, scale: 2 }),
+    budgetMaxInr: (0, pg_core_1.numeric)('budget_max_inr', { precision: 10, scale: 2 }),
+    status: (0, pg_core_1.varchar)('status', { length: 20 }).notNull().default('DRAFT'),
+    publicVisibilityConsent: (0, pg_core_1.boolean)('public_visibility_consent').notNull().default(false),
+    consentGrantedAt: (0, pg_core_1.timestamp)('consent_granted_at', { withTimezone: true }),
+    publicationReviewStatus: (0, pg_core_1.varchar)('publication_review_status', { length: 30 }).notNull().default('PENDING_AUTO_CHECK'),
+    closedReason: (0, pg_core_1.varchar)('closed_reason', { length: 64 }),
+    closedAt: (0, pg_core_1.timestamp)('closed_at', { withTimezone: true }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: (0, pg_core_1.timestamp)('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+exports.savedOpportunities = (0, pg_core_1.pgTable)('saved_opportunities', {
+    caregiverId: (0, pg_core_1.uuid)('caregiver_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    requirementId: (0, pg_core_1.uuid)('requirement_id').notNull().references(() => exports.careRequirements.id, { onDelete: 'cascade' }),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+    pk: (0, pg_core_1.primaryKey)({ columns: [t.caregiverId, t.requirementId] }),
+}));
+exports.marketplaceReports = (0, pg_core_1.pgTable)('marketplace_reports', {
+    id: (0, pg_core_1.uuid)('id').defaultRandom().primaryKey(),
+    reporterId: (0, pg_core_1.uuid)('reporter_id').notNull().references(() => exports.users.id, { onDelete: 'cascade' }),
+    targetType: (0, pg_core_1.varchar)('target_type', { length: 30 }).notNull(),
+    targetId: (0, pg_core_1.uuid)('target_id').notNull(),
+    reasonCode: (0, pg_core_1.varchar)('reason_code', { length: 40 }).notNull(),
+    details: (0, pg_core_1.varchar)('details', { length: 500 }),
+    status: (0, pg_core_1.varchar)('status', { length: 20 }).notNull().default('OPEN'),
+    createdAt: (0, pg_core_1.timestamp)('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 //# sourceMappingURL=index.js.map

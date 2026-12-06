@@ -86,6 +86,12 @@ runTest('1. Drizzle schema exports all required domain tables', () => {
     assert_1.default.ok(schema.safetyAlertResponses, 'safetyAlertResponses table must be exported');
     assert_1.default.ok(schema.memories, 'memories table must be exported');
     assert_1.default.ok(schema.activityAttempts, 'activityAttempts table must be exported');
+    // CG-01 Marketplace tables
+    assert_1.default.ok(schema.caregiverServices, 'caregiverServices table must be exported');
+    assert_1.default.ok(schema.caregiverAvailabilitySlots, 'caregiverAvailabilitySlots table must be exported');
+    assert_1.default.ok(schema.careRequirements, 'careRequirements table must be exported');
+    assert_1.default.ok(schema.savedOpportunities, 'savedOpportunities table must be exported');
+    assert_1.default.ok(schema.marketplaceReports, 'marketplaceReports table must be exported');
 });
 runTest('1c. Subsystem domain tables match PostgreSQL migration 019 schema', () => {
     assert_1.default.strictEqual(schema.routineDefinitions.patientId.name, 'patient_id');

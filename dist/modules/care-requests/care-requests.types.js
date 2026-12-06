@@ -26,7 +26,7 @@ exports.CreateCareRequestSchema = zod_1.z
     caregiverId: zod_1.z.string().uuid({ message: 'Valid caregiverId UUID is required' }),
     scheduleType: zod_1.z.enum(care_constants_1.CARE_REQUEST_SCHEDULE_TYPES),
     requestedShifts: zod_1.z.array(zod_1.z.enum(care_constants_1.CANONICAL_SHIFTS)).optional().nullable(),
-    daysOfWeek: zod_1.z.array(zod_1.z.number().int().min(0).max(7)).optional().nullable(),
+    daysOfWeek: zod_1.z.array(zod_1.z.number().int().min(0).max(6)).optional().nullable(),
     startDate: zod_1.z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: 'startDate must be in YYYY-MM-DD format' }),
     endDate: zod_1.z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { message: 'endDate must be in YYYY-MM-DD format' }).optional().nullable(),
     requestedCapabilities: zod_1.z.array(zod_1.z.enum(care_constants_1.CANONICAL_CAPABILITIES)).optional().default([]),

@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { type AvailabilityStatus, type TransportationMode } from '../../shared/constants/careTaxonomy';
+import type { AvailabilitySlotDTO, CaregiverServicePublicDTO } from '../marketplace/marketplace.types';
 export declare const DiscoveryQuerySchema: z.ZodObject<{
     search: z.ZodOptional<z.ZodString>;
     query: z.ZodOptional<z.ZodString>;
@@ -15,13 +17,27 @@ export declare const DiscoveryQuerySchema: z.ZodObject<{
     specializations: z.ZodOptional<z.ZodPipe<z.ZodUnion<readonly [z.ZodString, z.ZodArray<z.ZodString>]>, z.ZodTransform<string[], string | string[]>>>;
     languages: z.ZodOptional<z.ZodPipe<z.ZodUnion<readonly [z.ZodString, z.ZodArray<z.ZodString>]>, z.ZodTransform<string[], string | string[]>>>;
     availability: z.ZodOptional<z.ZodPipe<z.ZodUnion<readonly [z.ZodString, z.ZodArray<z.ZodString>]>, z.ZodTransform<string[], string | string[]>>>;
+    dayOfWeek: z.ZodOptional<z.ZodPipe<z.ZodUnion<readonly [z.ZodString, z.ZodArray<z.ZodUnion<readonly [z.ZodString, z.ZodNumber]>>]>, z.ZodTransform<number[], string | (string | number)[]>>>;
+    transportationMode: z.ZodOptional<z.ZodEnum<{
+        OWN_VEHICLE: "OWN_VEHICLE";
+        PUBLIC_TRANSPORT: "PUBLIC_TRANSPORT";
+        NONE: "NONE";
+    }>>;
+    availabilityStatus: z.ZodOptional<z.ZodEnum<{
+        AVAILABLE: "AVAILABLE";
+        LIMITED: "LIMITED";
+    }>>;
+    rateType: z.ZodOptional<z.ZodEnum<{
+        HOURLY: "HOURLY";
+        DAILY: "DAILY";
+    }>>;
     city: z.ZodOptional<z.ZodString>;
     maxHourlyRate: z.ZodOptional<z.ZodCoercedNumber<unknown>>;
+    maxDailyRate: z.ZodOptional<z.ZodCoercedNumber<unknown>>;
     targetPatientId: z.ZodOptional<z.ZodString>;
     page: z.ZodDefault<z.ZodCoercedNumber<unknown>>;
     limit: z.ZodDefault<z.ZodCoercedNumber<unknown>>;
     sortBy: z.ZodDefault<z.ZodEnum<{
-        rating: "rating";
         newest: "newest";
         experience: "experience";
         price_asc: "price_asc";
@@ -37,6 +53,7 @@ export interface CaregiverSearchResult {
     caregiverId: string;
     name: string;
     photoUrl: string | null;
+    headline: string | null;
     professionalRole: string | null;
     yearsOfExperience: number;
     dementiaExperienceYears: number;
@@ -45,20 +62,42 @@ export interface CaregiverSearchResult {
     careCapabilities: string[];
     languagesSpoken: string[];
     availabilityTypes: string[];
+    transportationMode: TransportationMode | null;
+    availabilityStatus: AvailabilityStatus | null;
+    scheduleTimezone: string;
+    isBookingSchedule: false;
     serviceCity: string | null;
     serviceRadiusKm: number;
     hourlyRateInr: number | null;
     dailyRateInr: number | null;
-    rating: number | null;
-    ratingCount: number;
     bioSummary: string | null;
-    isDiscoverable: boolean;
-    verificationStatus: string;
+    directoryVisibleConsent: boolean;
+    qualificationSource: 'SELF_REPORTED';
+    services: CaregiverServicePublicDTO[];
+    availabilitySlots: AvailabilitySlotDTO[];
+}
+export interface ServiceDiscoveryResult {
+    service: CaregiverServicePublicDTO;
+    caregiver: {
+        caregiverId: string;
+        name: string;
+        photoUrl: string | null;
+        headline: string | null;
+        yearsOfExperience: number;
+        dementiaExperienceYears: number;
+        hasDementiaTraining: boolean;
+        languagesSpoken: string[];
+        transportationMode: TransportationMode | null;
+        availabilityStatus: AvailabilityStatus | null;
+        scheduleTimezone: string;
+        isBookingSchedule: false;
+        qualificationSource: 'SELF_REPORTED';
+    };
+    availabilitySlots: AvailabilitySlotDTO[];
 }
 export interface CaregiverDetailedProfile extends CaregiverSearchResult {
     fullBio: string | null;
     qualifications: any[];
-    verificationStatus: string;
     updatedAt: string;
 }
 export interface DiscoveryPagination {
@@ -70,6 +109,10 @@ export interface DiscoveryPagination {
 }
 export interface DiscoverySearchResponse {
     caregivers: CaregiverSearchResult[];
+    pagination: DiscoveryPagination;
+}
+export interface ServiceDiscoveryResponse {
+    services: ServiceDiscoveryResult[];
     pagination: DiscoveryPagination;
 }
 //# sourceMappingURL=discovery.types.d.ts.map

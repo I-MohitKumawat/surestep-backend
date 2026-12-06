@@ -39,7 +39,9 @@ exports.updateMe = updateMe;
 exports.upsertPatientProfile = upsertPatientProfile;
 exports.updatePatientCapabilities = updatePatientCapabilities;
 exports.getPatientProfile = getPatientProfile;
+exports.getMyCaregiverProfile = getMyCaregiverProfile;
 exports.upsertCaregiverProfile = upsertCaregiverProfile;
+exports.updateCaregiverVisibility = updateCaregiverVisibility;
 exports.getCaregiverProfile = getCaregiverProfile;
 exports.upsertFamilyProfile = upsertFamilyProfile;
 exports.deleteMe = deleteMe;
@@ -47,6 +49,8 @@ exports.changePhone = changePhone;
 const response_1 = require("../../shared/utils/response");
 const AppError_1 = require("../../shared/errors/AppError");
 const languages_1 = require("../../shared/constants/languages");
+const careTaxonomy_1 = require("../../shared/constants/careTaxonomy");
+const publicationSafety_1 = require("../marketplace/publicationSafety");
 const svc = __importStar(require("./users.service"));
 const zod_1 = require("zod");
 const UpdateMeSchema = zod_1.z.object({
@@ -168,41 +172,188 @@ async function getPatientProfile(req, res) {
     (0, response_1.ok)(res, { profile });
 }
 // ─── Caregiver Profile ───────────────────────────────────────────────────────
+const FORBIDDEN_CAREGIVER_PROFILE_KEYS = [
+    'is_verified',
+    'isVerified',
+    'verification_status',
+    'verificationStatus',
+    'verification_notes',
+    'verificationNotes',
+    'verification_method',
+    'verificationMethod',
+    'verification_date',
+    'verificationDate',
+    'rating',
+    'rating_count',
+    'ratingCount',
+    'patients_handled',
+    'patientsHandled',
+    'emergency_response',
+    'emergencyResponse',
+    'can_assist_nearby',
+    'canAssistNearby',
+];
+const PositiveOptionalRateSchema = zod_1.z
+    .number({ message: 'Rate must be a finite number' })
+    .finite('Rate must be a finite number')
+    .gt(0, 'Rate must be greater than 0')
+    .max(100000, 'Rate cannot exceed 100000 INR')
+    .nullable()
+    .optional();
+const UpsertCaregiverProfileSchema = zod_1.z
+    .object({
+    headline: zod_1.z.string().trim().max(140, 'Headline cannot exceed 140 characters').nullable().optional(),
+    professional_role: zod_1.z.string().trim().max(50).nullable().optional(),
+    professionalRole: zod_1.z.string().trim().max(50).nullable().optional(),
+    bio: zod_1.z.string().trim().max(2000).nullable().optional(),
+    aboutMe: zod_1.z.string().trim().max(2000).nullable().optional(),
+    years_of_experience: zod_1.z.number().int().min(0).max(60).nullable().optional(),
+    yearsExperience: zod_1.z.number().int().min(0).max(60).nullable().optional(),
+    dementia_experience_years: zod_1.z.number().int().min(0).max(60).nullable().optional(),
+    dementiaExperienceYears: zod_1.z.number().int().min(0).max(60).nullable().optional(),
+    has_dementia_training: zod_1.z.boolean().nullable().optional(),
+    hasDementiaTraining: zod_1.z.boolean().nullable().optional(),
+    care_capabilities: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    careCapabilities: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    specializations: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    specs: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    qualifications: zod_1.z.array(zod_1.z.any()).max(20).optional(),
+    languages_spoken: zod_1.z.array(zod_1.z.string()).max(15).optional(),
+    languagesSpoken: zod_1.z.array(zod_1.z.string()).max(15).optional(),
+    availability_types: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    availabilityTypes: zod_1.z.array(zod_1.z.string()).max(20).optional(),
+    service_city: zod_1.z.string().trim().max(100).nullable().optional(),
+    serviceCity: zod_1.z.string().trim().max(100).nullable().optional(),
+    service_radius_km: zod_1.z.number().int().min(1).max(200).nullable().optional(),
+    serviceRadiusKm: zod_1.z.number().int().min(1).max(200).nullable().optional(),
+    max_patients: zod_1.z.number().int().min(1).max(20).nullable().optional(),
+    maxPatients: zod_1.z.number().int().min(1).max(20).nullable().optional(),
+    hourly_rate: PositiveOptionalRateSchema,
+    hourlyRate: PositiveOptionalRateSchema,
+    daily_rate: PositiveOptionalRateSchema,
+    dailyRate: PositiveOptionalRateSchema,
+    transportation_mode: zod_1.z.string().trim().max(40).nullable().optional(),
+    transportationMode: zod_1.z.string().trim().max(40).nullable().optional(),
+    availability_status: zod_1.z.enum(careTaxonomy_1.AVAILABILITY_STATUSES).nullable().optional(),
+    availabilityStatus: zod_1.z.enum(careTaxonomy_1.AVAILABILITY_STATUSES).nullable().optional(),
+    schedule_timezone: zod_1.z.string().trim().max(64).optional(),
+    scheduleTimezone: zod_1.z.string().trim().max(64).optional(),
+    directory_visible_consent: zod_1.z.boolean().optional(),
+    directoryVisibleConsent: zod_1.z.boolean().optional(),
+    is_discoverable: zod_1.z.boolean().nullable().optional(),
+    isDiscoverable: zod_1.z.boolean().nullable().optional(),
+})
+    .passthrough()
+    .superRefine((data, ctx) => {
+    const yearsExp = data.years_of_experience ?? data.yearsExperience;
+    const dementiaExp = data.dementia_experience_years ?? data.dementiaExperienceYears;
+    if (yearsExp !== undefined && yearsExp !== null && dementiaExp !== undefined && dementiaExp !== null && dementiaExp > yearsExp) {
+        ctx.addIssue({
+            code: zod_1.z.ZodIssueCode.custom,
+            path: ['dementia_experience_years'],
+            message: 'Dementia experience cannot exceed total experience',
+        });
+    }
+    const rawTransport = data.transportation_mode !== undefined ? data.transportation_mode : data.transportationMode;
+    if (rawTransport !== undefined && rawTransport !== null) {
+        const normalized = (0, careTaxonomy_1.normalizeTransportationMode)(rawTransport);
+        if (normalized === undefined) {
+            ctx.addIssue({
+                code: zod_1.z.ZodIssueCode.custom,
+                path: ['transportation_mode'],
+                message: `transportation_mode must be one of: ${careTaxonomy_1.TRANSPORTATION_MODES.join(', ')}`,
+            });
+        }
+    }
+    const tz = data.schedule_timezone ?? data.scheduleTimezone;
+    if (tz !== undefined) {
+        (0, publicationSafety_1.assertValidTimezone)(tz);
+    }
+});
+const PatchCaregiverVisibilitySchema = zod_1.z
+    .object({
+    directory_visible_consent: zod_1.z.boolean().optional(),
+    directoryVisibleConsent: zod_1.z.boolean().optional(),
+    availability_status: zod_1.z.enum(careTaxonomy_1.AVAILABILITY_STATUSES).nullable().optional(),
+    availabilityStatus: zod_1.z.enum(careTaxonomy_1.AVAILABILITY_STATUSES).nullable().optional(),
+})
+    .strict()
+    .superRefine((data, ctx) => {
+    const hasConsent = data.directory_visible_consent !== undefined || data.directoryVisibleConsent !== undefined;
+    const hasAvail = data.availability_status !== undefined || data.availabilityStatus !== undefined;
+    if (!hasConsent && !hasAvail) {
+        ctx.addIssue({
+            code: zod_1.z.ZodIssueCode.custom,
+            message: 'At least one visibility or availabilityStatus setting must be provided',
+        });
+    }
+});
+async function getMyCaregiverProfile(req, res) {
+    if (req.user.role !== 'CAREGIVER') {
+        throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Only caregivers can access self caregiver profile', 403);
+    }
+    const result = await svc.getMyCaregiverProfile(req.user.id);
+    (0, response_1.ok)(res, result);
+}
 async function upsertCaregiverProfile(req, res) {
     if (req.user.role !== 'CAREGIVER')
         throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Only caregivers can update caregiver profiles', 403);
-    const body = req.body || {};
-    const yearsExp = body.years_of_experience ?? body.yearsExperience;
-    if (yearsExp !== undefined && yearsExp !== null && (typeof yearsExp !== 'number' || yearsExp < 0)) {
-        throw new AppError_1.AppError('VALIDATION_ERROR', 'Years of experience must be a non-negative number', 400);
+    const rawBody = (req.body || {});
+    const forbiddenKeys = FORBIDDEN_CAREGIVER_PROFILE_KEYS.filter((k) => rawBody[k] !== undefined);
+    if (forbiddenKeys.length > 0) {
+        throw new AppError_1.AppError('INVALID_PROFILE_FIELDS', `Protected or retired fields cannot be set by caregiver clients: ${forbiddenKeys.join(', ')}`, 422);
     }
-    const dementiaExp = body.dementia_experience_years ?? body.dementiaExperienceYears;
-    if (dementiaExp !== undefined && dementiaExp !== null && (typeof dementiaExp !== 'number' || dementiaExp < 0)) {
-        throw new AppError_1.AppError('VALIDATION_ERROR', 'Dementia experience years must be a non-negative number', 400);
+    const parsed = UpsertCaregiverProfileSchema.safeParse(rawBody);
+    if (!parsed.success) {
+        const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid caregiver profile payload';
+        throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
     }
-    if (yearsExp !== undefined && dementiaExp !== undefined && dementiaExp > yearsExp) {
-        throw new AppError_1.AppError('VALIDATION_ERROR', 'Dementia experience cannot exceed total experience', 400);
-    }
-    const hourlyRate = body.hourly_rate ?? body.hourlyRate;
-    if (hourlyRate !== undefined && hourlyRate !== null && (typeof hourlyRate !== 'number' || hourlyRate < 0)) {
-        throw new AppError_1.AppError('VALIDATION_ERROR', 'Hourly rate must be a non-negative number', 400);
-    }
-    const dailyRate = body.daily_rate ?? body.dailyRate;
-    if (dailyRate !== undefined && dailyRate !== null && (typeof dailyRate !== 'number' || dailyRate < 0)) {
-        throw new AppError_1.AppError('VALIDATION_ERROR', 'Daily rate must be a non-negative number', 400);
-    }
-    const profile = await svc.upsertCaregiverProfile(req.user.id, req.body);
+    const profile = await svc.upsertCaregiverProfile(req.user.id, parsed.data);
     (0, response_1.ok)(res, { profile });
 }
+async function updateCaregiverVisibility(req, res) {
+    if (req.user.role !== 'CAREGIVER') {
+        throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Only caregivers can update visibility settings', 403);
+    }
+    const parsed = PatchCaregiverVisibilitySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+        const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid visibility update';
+        throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
+    }
+    const result = await svc.updateCaregiverVisibility(req.user.id, parsed.data);
+    (0, response_1.ok)(res, result);
+}
 async function getCaregiverProfile(req, res) {
-    const profile = await svc.getCaregiverProfile(req.params.id, req.user?.id);
+    const targetPatientId = typeof req.query.targetPatientId === 'string' && req.query.targetPatientId.trim()
+        ? req.query.targetPatientId.trim()
+        : undefined;
+    const profile = await svc.getCaregiverProfile(req.params.id, req.user, targetPatientId);
     (0, response_1.ok)(res, { profile });
 }
 // ─── Family Profile ──────────────────────────────────────────────────────────
+const UpsertFamilyProfileSchema = zod_1.z
+    .object({
+    relation_label: zod_1.z.string().trim().max(50).nullable().optional(),
+    proximity: zod_1.z.string().trim().max(50).nullable().optional(),
+    involvement_interests: zod_1.z.array(zod_1.z.string().trim().max(80)).optional(),
+    avatar_url: zod_1.z.string().trim().nullable().optional(),
+    notify_on_breach: zod_1.z.boolean().optional(),
+    notify_on_missed_critical: zod_1.z.boolean().optional(),
+    notify_on_sos: zod_1.z.boolean().optional(),
+    notify_on_daily_digest: zod_1.z.boolean().optional(),
+    digest_frequency: zod_1.z.string().trim().max(20).optional(),
+    whatsapp_number: zod_1.z.string().trim().max(20).nullable().optional(),
+})
+    .passthrough();
 async function upsertFamilyProfile(req, res) {
     if (req.user.role !== 'FAMILY')
         throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Only family members can update family profiles', 403);
-    const profile = await svc.upsertFamilyProfile(req.user.id, req.body);
+    const parsed = UpsertFamilyProfileSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+        const message = parsed.error.issues.map((issue) => issue.message).join(', ') || 'Invalid family profile payload';
+        throw new AppError_1.AppError('VALIDATION_ERROR', message, 422);
+    }
+    const profile = await svc.upsertFamilyProfile(req.user.id, parsed.data);
     (0, response_1.ok)(res, { profile });
 }
 // ─── Account Deletion & Phone Change ─────────────────────────────────────────

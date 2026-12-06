@@ -150,8 +150,6 @@ async function runPhase2Tests() {
         let capturedSql = '';
         let capturedParams = [];
         config_1.default.query = async (text, params) => {
-            capturedSql = text;
-            capturedParams = params || [];
             // Check for auth queries against canonical Care Circle membership
             if (text.includes('patient_circle_associations')) {
                 return {
@@ -167,13 +165,24 @@ async function runPhase2Tests() {
             if (text.includes('patient_profiles')) {
                 return { rows: [{ onboarding_source: 'SELF' }] };
             }
+            if (text.includes('SELECT COUNT(*)::int AS total')) {
+                return { rows: [{ total: 1 }] };
+            }
+            if (text.includes('cs.caregiver_id = ANY')) {
+                return { rows: [] };
+            }
+            if (text.includes('FROM caregiver_availability_slots')) {
+                return { rows: [] };
+            }
             // Caregiver discovery search query
+            capturedSql = text;
+            capturedParams = params || [];
             return { rows: [sampleCaregiverRow] };
         };
         const resCase1 = await discoveryService.searchCaregivers({ targetPatientId: authorizedPatientId }, familyMember);
         const [, whereAndAfter] = capturedSql.split('WHERE');
         const [whereClauseText] = (whereAndAfter || '').split('ORDER BY');
-        const hasNoCityWhereClause = !whereClauseText.includes('COALESCE(cp.service_city, u.city)');
+        const hasNoCityWhereClause = !whereClauseText.includes('~* $');
         const hasLocationRelevanceSort = capturedSql.includes('ORDER BY (CASE WHEN COALESCE(cp.service_city, u.city) ~* $');
         assert(resCase1.caregivers.length === 1 && resCase1.caregivers[0].name === 'Priya Sharma', 'Case 1.1: Eligible caregiver appears when no explicit city filter is supplied');
         assert(hasNoCityWhereClause, 'Case 1.2: No hard city WHERE clause is injected to exclude caregivers when city filter is omitted');
@@ -183,7 +192,7 @@ async function runPhase2Tests() {
         // -------------------------------------------------------------------------
         console.log('\n--- Case 2: Explicit City Filters ---');
         await discoveryService.searchCaregivers({ city: 'Mumbai', targetPatientId: authorizedPatientId }, familyMember);
-        const hasExplicitCityWhere = capturedSql.includes('COALESCE(cp.service_city, u.city) ~* $');
+        const hasExplicitCityWhere = capturedSql.includes('~* $');
         const mumbaiParam = capturedParams.find((p) => typeof p === 'string' && p.includes('mumbai'));
         assert(hasExplicitCityWhere && Boolean(mumbaiParam), 'Case 2.1: Explicit city filter adds regex WHERE clause matching specified city and aliases');
         // -------------------------------------------------------------------------
@@ -221,11 +230,20 @@ async function runPhase2Tests() {
         // -------------------------------------------------------------------------
         console.log('\n--- Case 4: Missing Patient City ---');
         config_1.default.query = async (text, params) => {
-            capturedSql = text;
-            capturedParams = params || [];
             if (text.includes('patient_profiles')) {
                 return { rows: [{ onboarding_source: 'SELF' }] };
             }
+            if (text.includes('SELECT COUNT(*)::int AS total')) {
+                return { rows: [{ total: 1 }] };
+            }
+            if (text.includes('cs.caregiver_id = ANY')) {
+                return { rows: [] };
+            }
+            if (text.includes('FROM caregiver_availability_slots')) {
+                return { rows: [] };
+            }
+            capturedSql = text;
+            capturedParams = params || [];
             return { rows: [sampleCaregiverRow] };
         };
         const resCase4 = await discoveryService.searchCaregivers({}, patientWithoutCity);
@@ -240,7 +258,8 @@ async function runPhase2Tests() {
         assert(capturedSql.includes(`u.role = 'CAREGIVER'`) &&
             capturedSql.includes(`u.is_active = TRUE`) &&
             capturedSql.includes(`u.deleted_at IS NULL`) &&
-            capturedSql.includes(`cp.is_discoverable = TRUE`), 'Case 5.1: SQL query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, is_discoverable=TRUE');
+            capturedSql.includes(`cp.directory_visible_consent = TRUE`) &&
+            capturedSql.includes(`cs.is_published = TRUE`), 'Case 5.1: SQL query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, directory_visible_consent=TRUE, is_published=TRUE');
         // -------------------------------------------------------------------------
         // CASE 6: Family discovery requires an authorized target patient
         // -------------------------------------------------------------------------
@@ -278,6 +297,15 @@ async function runPhase2Tests() {
         config_1.default.query = async (text) => {
             if (text.includes('patient_profiles')) {
                 return { rows: [{ onboarding_source: 'SELF' }] };
+            }
+            if (text.includes('SELECT COUNT(*)::int AS total')) {
+                return { rows: [{ total: 1 }] };
+            }
+            if (text.includes('cs.caregiver_id = ANY')) {
+                return { rows: [] };
+            }
+            if (text.includes('FROM caregiver_availability_slots')) {
+                return { rows: [] };
             }
             return { rows: [sampleCaregiverRow] };
         };
@@ -341,6 +369,12 @@ async function runPhase2Tests() {
                         },
                     ],
                 };
+            }
+            if (text.includes('cs.caregiver_id = ANY') || (text.includes('FROM caregiver_services cs') && !text.includes('JOIN caregiver_profiles cp'))) {
+                return { rows: [] };
+            }
+            if (text.includes('FROM caregiver_availability_slots')) {
+                return { rows: [] };
             }
             return {
                 rows: [

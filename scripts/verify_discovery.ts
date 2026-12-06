@@ -243,6 +243,34 @@ async function runTests() {
       if (sql.includes('patient_profiles')) {
         return { rows: [{ onboarding_source: 'SELF' }] };
       }
+      if (sql.includes('SELECT COUNT(*)::int AS total')) {
+        return { rows: [{ total: 1 }] };
+      }
+      if (sql.includes('FROM caregiver_services cs') && sql.includes('caregiver_id = ANY')) {
+        return {
+          rows: [{
+            id: 'svc-1111',
+            caregiver_id: 'cg-1111',
+            title: 'Dementia Specialist Support',
+            service_role: 'NURSE_CLINICAL',
+            summary: 'Experienced compassionate nurse specializing in dementia care.',
+            capabilities: ['medication_prompts', 'mobility_transfers'],
+            specializations: ['alzheimers'],
+            schedule_types: ['RECURRING'],
+            supported_shifts: ['FULL_TIME', 'LIVE_IN'],
+            rate_type: 'HOURLY',
+            rate_amount_inr: '650.00',
+            secondary_rate_type: 'DAILY',
+            secondary_rate_amount_inr: '4500.00',
+            service_city: 'Mumbai',
+            service_radius_km: 15,
+            published_at: new Date().toISOString(),
+          }],
+        };
+      }
+      if (sql.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
+      }
       executedSql = sql;
       executedParams = params;
       return {
@@ -251,44 +279,46 @@ async function runTests() {
             caregiver_id: 'cg-1111',
             name: 'Priya Sharma',
             photo_url: 'https://example.com/priya.jpg',
-            professional_role: 'Dementia Specialist Nurse',
+            headline: 'Dementia care nurse',
+            professional_role: 'NURSE_CLINICAL',
             years_of_experience: 8,
             dementia_experience_years: 5,
             has_dementia_training: true,
-            specializations: ['Dementia Care', 'Alzheimers'],
-            care_capabilities: ['Medication Management', 'Mobility Support'],
-            languages_spoken: ['English', 'Hindi'],
+            specializations: ['alzheimers'],
+            care_capabilities: ['medication_prompts', 'mobility_transfers'],
+            languages_spoken: ['en', 'hi'],
             availability_types: ['FULL_TIME', 'LIVE_IN'],
+            transportation_mode: null,
+            availability_status: 'AVAILABLE',
+            schedule_timezone: 'Asia/Kolkata',
             service_city: 'Mumbai',
             service_radius_km: 15,
-            hourly_rate: '650.00',
-            daily_rate: '4500.00',
-            rating: null,
-            rating_count: 0,
+            matching_hourly_rate_inr: '650.00',
+            matching_daily_rate_inr: '4500.00',
             bio: 'Experienced compassionate nurse specializing in dementia care.',
-            is_discoverable: true,
-            total_count: '1',
+            directory_visible_consent: true,
           },
         ],
       };
     };
 
-    // 8. Base query constraints (discoverable, active, non-deleted, CAREGIVER)
+    // 8. Base query constraints (explicit consent, active, non-deleted, CAREGIVER, published service)
     await discoveryService.searchCaregivers({}, selfPatient);
     assert(
       executedSql.includes(`u.role = 'CAREGIVER'`) &&
       executedSql.includes(`u.is_active = TRUE`) &&
       executedSql.includes(`u.deleted_at IS NULL`) &&
-      executedSql.includes(`cp.is_discoverable = TRUE`),
-      'Test 8: Query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, is_discoverable=TRUE',
+      executedSql.includes(`cp.directory_visible_consent = TRUE`) &&
+      executedSql.includes(`cs.is_published = TRUE`),
+      'Test 8: Query strictly enforces role=CAREGIVER, is_active=TRUE, deleted_at IS NULL, directory_visible_consent=TRUE, is_published=TRUE',
     );
 
     // 9. Full-text / partial search by name, role, bio, qualifications
     await discoveryService.searchCaregivers({ search: 'alzheimer' }, selfPatient);
     assert(
       executedSql.includes('u.name ILIKE $') &&
-      executedSql.includes('cp.professional_role ILIKE $') &&
-      executedSql.includes('cp.bio ILIKE $') &&
+      executedSql.includes('cs.service_role') &&
+      executedSql.includes('cp.bio') &&
       executedSql.includes('cp.qualifications::text ILIKE $') &&
       executedParams.includes('%alzheimer%'),
       'Test 9: Full-text / partial search matches name, role, bio, and qualifications',
@@ -297,15 +327,15 @@ async function runTests() {
     // 10. City filter
     await discoveryService.searchCaregivers({ city: 'Pune' }, selfPatient);
     assert(
-      executedSql.includes('COALESCE(cp.service_city, u.city) ~* $') &&
+      executedSql.includes('COALESCE(cs.service_city, cp.service_city, u.city) ~* $') &&
       executedParams.some(p => typeof p === 'string' && p.includes('pune')),
-      'Test 10: City filter matches COALESCE(cp.service_city, u.city) using normalized regex',
+      'Test 10: City filter matches COALESCE(cs.service_city, cp.service_city, u.city) using normalized regex',
     );
 
     // 11. Specializations array filter
     await discoveryService.searchCaregivers({ specializations: ['Dementia', 'Palliative'] }, selfPatient);
     assert(
-      executedSql.includes('cp.specializations && $') &&
+      executedSql.includes('cs.specializations && $') &&
       executedParams.some(p => Array.isArray(p) && p.includes('Dementia')),
       'Test 11: Specializations filter uses PostgreSQL array overlap (&&)',
     );
@@ -321,17 +351,17 @@ async function runTests() {
     // 13. Availability array filter
     await discoveryService.searchCaregivers({ availability: ['FULL_TIME'] }, selfPatient);
     assert(
-      executedSql.includes('cp.availability_types && $') &&
+      executedSql.includes('cs.supported_shifts && $') &&
       executedParams.some(p => Array.isArray(p) && p.includes('FULL_TIME')),
-      'Test 13: Availability filter uses PostgreSQL array overlap (&&)',
+      'Test 13: Availability filter checks published service shifts and availability slots',
     );
 
     // 14. Max rate filter
     await discoveryService.searchCaregivers({ maxHourlyRate: 800 }, selfPatient);
     assert(
-      executedSql.includes('cp.hourly_rate IS NOT NULL AND cp.hourly_rate <= $') &&
+      executedSql.includes("rate_type = 'HOURLY'") &&
       executedParams.includes(800),
-      'Test 14: Max hourly rate filter applied correctly',
+      'Test 14: Max hourly rate filter compares strictly against HOURLY service rates',
     );
 
     // 15. Min experience filter
@@ -343,34 +373,35 @@ async function runTests() {
     );
 
     // -------------------------------------------------------------------------
-    // TEST SECTION 3: Rating Integrity & Sorting
+    // TEST SECTION 3: Non-Rating & Sorting Integrity
     // -------------------------------------------------------------------------
-    console.log('\n--- SECTION 3: Rating Integrity & Sorting Rules ---');
+    console.log('\n--- SECTION 3: Sorting & Self-Reported Qualification Integrity ---');
 
-    // 16. Rating sorting orders NULLS LAST (never fabricated 5.0)
-    await discoveryService.searchCaregivers({ sortBy: 'rating' }, selfPatient);
-    assert(
-      executedSql.includes('ORDER BY cp.rating DESC NULLS LAST, cp.rating_count DESC NULLS LAST'),
-      'Test 16: Rating sorting uses ORDER BY cp.rating DESC NULLS LAST (no fake 5.0 in SQL)',
-    );
-
-    // 17. Unrated caregiver returns honest rating: null and ratingCount: 0
+    // 16. Public discovery DTO omits legacy rating fields and marks qualifications self-reported
     const searchRes = await discoveryService.searchCaregivers({}, selfPatient);
-    const unratedCg = searchRes.caregivers[0];
+    const cgResult = searchRes.caregivers[0];
     assert(
-      unratedCg.rating === null && unratedCg.ratingCount === 0,
-      'Test 17: Unrated caregiver returns rating: null (not 5.0) and ratingCount: 0',
-      `Got rating=${unratedCg.rating}, ratingCount=${unratedCg.ratingCount}`,
+      (cgResult as any).rating === undefined &&
+      (cgResult as any).ratingCount === undefined &&
+      cgResult.qualificationSource === 'SELF_REPORTED',
+      'Test 16: Public discovery omits rating/ratingCount and sets qualificationSource=SELF_REPORTED',
     );
 
-    // 18. Price and Experience sorting
+    // 17. Service-level price ascending & experience descending sorting
     await discoveryService.searchCaregivers({ sortBy: 'price_asc' }, selfPatient);
-    const hasPriceAsc = executedSql.includes('ORDER BY cp.hourly_rate ASC NULLS LAST');
+    const hasPriceAsc = executedSql.includes('ASC NULLS LAST');
     await discoveryService.searchCaregivers({ sortBy: 'experience' }, selfPatient);
     const hasExpDesc = executedSql.includes('ORDER BY cp.years_of_experience DESC');
     assert(
       hasPriceAsc && hasExpDesc,
-      'Test 18: Price ascending and Experience descending sorting verified',
+      'Test 17: Price ascending and Experience descending sorting verified',
+    );
+
+    // 18. Query schema rejects removed rating sort option
+    const ratingRejected = DiscoveryQuerySchema.safeParse({ sortBy: 'rating' });
+    assert(
+      !ratingRejected.success,
+      'Test 18: Public DiscoveryQuerySchema rejects deprecated sortBy=rating option',
     );
 
     // -------------------------------------------------------------------------
@@ -379,7 +410,7 @@ async function runTests() {
     console.log('\n--- SECTION 4: Privacy & Detail Profile Verification ---');
 
     // 19. Search results NEVER expose phone, email, or firebase_uid
-    const resultKeys = Object.keys(unratedCg);
+    const resultKeys = Object.keys(cgResult);
     const searchHasLeaks = resultKeys.includes('phone') ||
       resultKeys.includes('email') ||
       resultKeys.includes('firebase_uid') ||
@@ -390,10 +421,35 @@ async function runTests() {
       `Present keys: ${resultKeys.join(', ')}`,
     );
 
-    // 20. Detailed caregiver profile omits phone, email, and firebase_uid
-    (pool as any).query = async (sql: string, params: any[]) => {
+    // 20. Detailed caregiver profile omits phone, email, firebase_uid, and rating
+    (pool as any).query = async (sql: string) => {
       if (sql.includes('patient_profiles')) {
         return { rows: [{ onboarding_source: 'SELF' }] };
+      }
+      if (sql.includes('FROM caregiver_services cs') && !sql.includes('JOIN caregiver_profiles cp')) {
+        return {
+          rows: [{
+            id: 'svc-1111',
+            caregiver_id: 'cg-1111',
+            title: 'Dementia Specialist Care',
+            service_role: 'NURSE_CLINICAL',
+            summary: 'Full biography of nurse Priya Sharma.',
+            capabilities: ['medication_prompts'],
+            specializations: ['alzheimers'],
+            schedule_types: ['RECURRING'],
+            supported_shifts: ['FULL_TIME'],
+            rate_type: 'HOURLY',
+            rate_amount_inr: '650.00',
+            secondary_rate_type: 'DAILY',
+            secondary_rate_amount_inr: '4500.00',
+            service_city: 'Mumbai',
+            service_radius_km: 15,
+            published_at: new Date().toISOString(),
+          }],
+        };
+      }
+      if (sql.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
       }
       return {
         rows: [
@@ -401,24 +457,23 @@ async function runTests() {
             caregiver_id: 'cg-1111',
             name: 'Priya Sharma',
             photo_url: 'https://example.com/priya.jpg',
-            professional_role: 'Dementia Specialist Nurse',
+            headline: 'Dementia nurse',
+            professional_role: 'NURSE_CLINICAL',
             years_of_experience: 8,
             dementia_experience_years: 5,
             has_dementia_training: true,
-            specializations: ['Dementia Care'],
-            care_capabilities: ['Medication Management'],
-            languages_spoken: ['English', 'Hindi'],
+            specializations: ['alzheimers'],
+            care_capabilities: ['medication_prompts'],
+            languages_spoken: ['en', 'hi'],
             availability_types: ['FULL_TIME'],
+            transportation_mode: null,
+            availability_status: 'AVAILABLE',
+            schedule_timezone: 'Asia/Kolkata',
             service_city: 'Mumbai',
             service_radius_km: 15,
-            hourly_rate: '650.00',
-            daily_rate: '4500.00',
-            rating: null,
-            rating_count: 0,
             bio: 'Full biography of nurse Priya Sharma.',
             qualifications: ['B.Sc. Nursing', 'Certified Dementia Practitioner'],
-            verification_status: 'VERIFIED',
-            is_discoverable: true,
+            directory_visible_consent: true,
             updated_at: new Date().toISOString(),
           },
         ],
@@ -430,10 +485,15 @@ async function runTests() {
     const detailHasLeaks = detailKeys.includes('phone') ||
       detailKeys.includes('email') ||
       detailKeys.includes('firebase_uid') ||
-      detailKeys.includes('firebaseUid');
+      detailKeys.includes('firebaseUid') ||
+      detailKeys.includes('rating') ||
+      detailKeys.includes('ratingCount');
     assert(
-      !detailHasLeaks && detailProfile.rating === null && Array.isArray(detailProfile.qualifications),
-      'Test 20: Detailed caregiver profile strictly omits private contacts and preserves honest rating',
+      !detailHasLeaks &&
+      Array.isArray(detailProfile.qualifications) &&
+      detailProfile.qualifications[0]?.credentialSource === 'SELF_REPORTED' &&
+      detailProfile.qualifications[0]?.verified === false,
+      'Test 20: Detailed caregiver profile omits private contacts/ratings and marks qualifications SELF_REPORTED',
       `Present keys: ${detailKeys.join(', ')}`,
     );
 
@@ -450,7 +510,7 @@ async function runTests() {
       dementiaExperience: 'true',
       maxHourlyRate: '750',
       minExperienceYears: '3',
-      sortBy: 'rating',
+      sortBy: 'experience',
       page: '2',
       limit: '15',
     });

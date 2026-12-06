@@ -50,6 +50,12 @@ runTest('1. Drizzle schema exports all required domain tables', () => {
   assert.ok(schema.safetyAlertResponses, 'safetyAlertResponses table must be exported');
   assert.ok(schema.memories, 'memories table must be exported');
   assert.ok(schema.activityAttempts, 'activityAttempts table must be exported');
+  // CG-01 Marketplace tables
+  assert.ok(schema.caregiverServices, 'caregiverServices table must be exported');
+  assert.ok(schema.caregiverAvailabilitySlots, 'caregiverAvailabilitySlots table must be exported');
+  assert.ok(schema.careRequirements, 'careRequirements table must be exported');
+  assert.ok(schema.savedOpportunities, 'savedOpportunities table must be exported');
+  assert.ok(schema.marketplaceReports, 'marketplaceReports table must be exported');
 });
 
 runTest('1c. Subsystem domain tables match PostgreSQL migration 019 schema', () => {

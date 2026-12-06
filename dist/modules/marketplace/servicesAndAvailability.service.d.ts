@@ -1,0 +1,91 @@
+import { type AvailabilitySlotDTO, type CaregiverAvailabilityDTO, type CaregiverServiceDTO } from './marketplace.types';
+export interface CaregiverReadiness {
+    isEligibleForDirectory: boolean;
+    profileComplete: boolean;
+    hasPublishedService: boolean;
+    publishedServicesCount: number;
+    missingRequirements: string[];
+}
+export declare function evaluateCaregiverProfileReadiness(userRow: {
+    name?: string | null;
+    city?: string | null;
+    is_active?: boolean;
+    deleted_at?: any;
+}, profileRow: any | null, publishedServicesCount: number): CaregiverReadiness;
+export declare function getServiceMissingPublishFields(row: any): string[];
+export declare function extractHourlyAndDailyRates(row: {
+    rate_type?: string | null;
+    rate_amount_inr?: string | number | null;
+    secondary_rate_type?: string | null;
+    secondary_rate_amount_inr?: string | number | null;
+}): {
+    hourlyRateInr: number | null;
+    dailyRateInr: number | null;
+};
+export declare function mapCaregiverServiceDTO(row: any): CaregiverServiceDTO;
+export declare function mapAvailabilitySlotDTO(row: any): AvailabilitySlotDTO;
+export declare function listMyServices(caregiverId: string, includeArchived?: boolean): Promise<CaregiverServiceDTO[]>;
+export declare function getMyServiceById(caregiverId: string, serviceId: string): Promise<CaregiverServiceDTO>;
+export declare function createCaregiverService(caregiverId: string, rawBody: unknown): Promise<CaregiverServiceDTO>;
+export declare function updateCaregiverService(caregiverId: string, serviceId: string, rawBody: unknown): Promise<CaregiverServiceDTO>;
+export declare function publishCaregiverService(caregiverId: string, serviceId: string, rawBody: unknown): Promise<CaregiverServiceDTO>;
+export declare function archiveCaregiverService(caregiverId: string, serviceId: string): Promise<{
+    archived: true;
+    serviceId: string;
+}>;
+export declare function getCaregiverAvailability(caregiverId: string): Promise<CaregiverAvailabilityDTO>;
+export declare function putCaregiverAvailability(caregiverId: string, rawBody: unknown): Promise<CaregiverAvailabilityDTO>;
+export declare function sanitizeQualificationsSelfReported(raw: any): any[];
+export declare function mapSelfCaregiverUserRow(row: any): {
+    user_id: any;
+    userId: any;
+    name: any;
+    photo_url: any;
+    photoUrl: any;
+    city: any;
+    preferred_language: import("../../shared/constants/languages").SupportedLanguageCode;
+    preferredLanguage: import("../../shared/constants/languages").SupportedLanguageCode;
+    headline: any;
+    professional_role: string | null;
+    professionalRole: string | null;
+    years_of_experience: any;
+    yearsExperience: any;
+    dementia_experience_years: any;
+    dementiaExperienceYears: any;
+    has_dementia_training: boolean;
+    hasDementiaTraining: boolean;
+    care_capabilities: any;
+    careCapabilities: any;
+    specializations: any;
+    qualifications: any[];
+    languages_spoken: any;
+    languagesSpoken: any;
+    availability_types: any;
+    availabilityTypes: any;
+    transportation_mode: any;
+    transportationMode: any;
+    availability_status: any;
+    availabilityStatus: any;
+    schedule_timezone: any;
+    scheduleTimezone: any;
+    service_city: any;
+    serviceCity: any;
+    service_radius_km: any;
+    serviceRadiusKm: any;
+    max_patients: any;
+    maxPatients: any;
+    hourly_rate: number | null;
+    hourlyRate: number | null;
+    daily_rate: number | null;
+    dailyRate: number | null;
+    bio: any;
+    aboutMe: any;
+    directory_visible_consent: boolean;
+    directoryVisibleConsent: boolean;
+    directory_consent_at: string | null;
+    directoryConsentAt: string | null;
+    publication_review_status: any;
+    qualification_source: string;
+    updated_at: string;
+};
+//# sourceMappingURL=servicesAndAvailability.service.d.ts.map

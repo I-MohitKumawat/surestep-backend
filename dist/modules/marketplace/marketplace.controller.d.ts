@@ -1,0 +1,23 @@
+import { Request, Response } from 'express';
+export declare function listMyServices(req: Request, res: Response): Promise<void>;
+export declare function getMyService(req: Request, res: Response): Promise<void>;
+export declare function createService(req: Request, res: Response): Promise<void>;
+export declare function updateService(req: Request, res: Response): Promise<void>;
+export declare function publishService(req: Request, res: Response): Promise<void>;
+export declare function archiveService(req: Request, res: Response): Promise<void>;
+export declare function getMyAvailability(req: Request, res: Response): Promise<void>;
+export declare function putMyAvailability(req: Request, res: Response): Promise<void>;
+export declare function createRequirement(req: Request, res: Response): Promise<void>;
+export declare function listMyRequirements(req: Request, res: Response): Promise<void>;
+export declare function getMyRequirement(req: Request, res: Response): Promise<void>;
+export declare function updateRequirement(req: Request, res: Response): Promise<void>;
+export declare function publishRequirement(req: Request, res: Response): Promise<void>;
+export declare function pauseRequirement(req: Request, res: Response): Promise<void>;
+export declare function closeRequirement(req: Request, res: Response): Promise<void>;
+export declare function searchOpportunities(req: Request, res: Response): Promise<void>;
+export declare function listSavedOpportunities(req: Request, res: Response): Promise<void>;
+export declare function getOpportunityById(req: Request, res: Response): Promise<void>;
+export declare function saveOpportunity(req: Request, res: Response): Promise<void>;
+export declare function removeSavedOpportunity(req: Request, res: Response): Promise<void>;
+export declare function createMarketplaceReport(req: Request, res: Response): Promise<void>;
+//# sourceMappingURL=marketplace.controller.d.ts.map

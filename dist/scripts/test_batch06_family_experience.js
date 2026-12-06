@@ -148,7 +148,13 @@ async function mockQuery(sqlRaw, params = []) {
             return { rows: [] };
         return { rows: [{ ...(store.patientProfiles.get(params[0]) || {}), ...u }] };
     }
-    if (sql.includes('FROM users u') && sql.includes('JOIN caregiver_profiles cp') && sql.includes('cp.is_discoverable = TRUE')) {
+    if (sql.includes('SELECT COUNT(*)::int AS total') && sql.includes('caregiver_profiles cp')) {
+        return { rows: [{ total: [...store.caregiverProfiles.values()].filter((cp) => cp.is_discoverable).length }] };
+    }
+    if (sql.includes('FROM caregiver_services cs') || sql.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
+    }
+    if (sql.includes('FROM users u') && sql.includes('JOIN caregiver_profiles cp') && (sql.includes('cp.is_discoverable = TRUE') || sql.includes('cp.directory_visible_consent = TRUE'))) {
         const rows = [...store.caregiverProfiles.values()]
             .filter((cp) => cp.is_discoverable)
             .map((cp) => {

@@ -41,7 +41,9 @@ exports.updateMe = updateMe;
 exports.upsertPatientProfile = upsertPatientProfile;
 exports.getPatientProfile = getPatientProfile;
 exports.updatePatientCapabilities = updatePatientCapabilities;
+exports.getMyCaregiverProfile = getMyCaregiverProfile;
 exports.upsertCaregiverProfile = upsertCaregiverProfile;
+exports.updateCaregiverVisibility = updateCaregiverVisibility;
 exports.getCaregiverProfile = getCaregiverProfile;
 exports.upsertFamilyProfile = upsertFamilyProfile;
 exports.deleteAccount = deleteAccount;
@@ -50,6 +52,9 @@ const config_1 = __importDefault(require("../../db/config"));
 const firebase_1 = require("../../config/firebase");
 const AppError_1 = require("../../shared/errors/AppError");
 const languages_1 = require("../../shared/constants/languages");
+const careTaxonomy_1 = require("../../shared/constants/careTaxonomy");
+const publicationSafety_1 = require("../marketplace/publicationSafety");
+const servicesAndAvailability_service_1 = require("../marketplace/servicesAndAvailability.service");
 const devAuth_1 = require("../../shared/utils/devAuth");
 const socketRooms_1 = require("../../shared/realtime/socketRooms");
 // ─── Users ───────────────────────────────────────────────────────────────────
@@ -626,178 +631,454 @@ async function updatePatientCapabilities(userId, dto) {
     }
 }
 // ─── Caregiver Profile ───────────────────────────────────────────────────────
+async function getMyCaregiverProfile(userId) {
+    const result = await config_1.default.query(`SELECT cp.*, u.id AS user_id, u.name, u.photo_url, u.city, u.preferred_language,
+            u.is_active, u.deleted_at
+     FROM users u
+     LEFT JOIN caregiver_profiles cp ON cp.user_id = u.id
+     WHERE u.id = $1 AND u.role = 'CAREGIVER' AND u.is_active = TRUE AND u.deleted_at IS NULL`, [userId]);
+    const row = result.rows[0];
+    if (!row) {
+        throw new AppError_1.AppError('NOT_FOUND', 'Caregiver account not found', 404);
+    }
+    const [services, availability] = await Promise.all([
+        (0, servicesAndAvailability_service_1.listMyServices)(userId, false),
+        (0, servicesAndAvailability_service_1.getCaregiverAvailability)(userId),
+    ]);
+    const publishedServicesCount = services.filter((s) => s.isPublished).length;
+    const readiness = (0, servicesAndAvailability_service_1.evaluateCaregiverProfileReadiness)(row, row, publishedServicesCount);
+    const profile = (0, servicesAndAvailability_service_1.mapSelfCaregiverUserRow)(row);
+    return {
+        profile,
+        services,
+        availability,
+        availabilitySlots: availability.slots,
+        readiness,
+    };
+}
 async function upsertCaregiverProfile(userId, data) {
+    const headlineProvided = data.headline !== undefined;
+    const rawHeadline = data.headline !== undefined ? (data.headline ? String(data.headline).trim() : null) : undefined;
+    if (rawHeadline) {
+        (0, publicationSafety_1.scanPublicTextForViolations)(rawHeadline, 'headline', 'PROFILE');
+    }
+    const rawBio = data.bio !== undefined ? data.bio : data.aboutMe;
+    const bioProvided = rawBio !== undefined;
+    const cleanBio = rawBio !== undefined ? (rawBio ? String(rawBio).trim() : null) : undefined;
+    if (cleanBio) {
+        (0, publicationSafety_1.scanPublicTextForViolations)(cleanBio, 'bio', 'PROFILE');
+    }
+    const rawTransport = data.transportation_mode !== undefined ? data.transportation_mode : data.transportationMode;
+    const transportProvided = rawTransport !== undefined;
+    const normalizedTransport = rawTransport !== undefined ? ((0, careTaxonomy_1.normalizeTransportationMode)(rawTransport) ?? null) : undefined;
+    const rawAvailStatus = data.availability_status !== undefined ? data.availability_status : data.availabilityStatus;
+    const availStatusProvided = rawAvailStatus !== undefined;
+    const rawTz = data.schedule_timezone ?? data.scheduleTimezone;
+    const tzProvided = rawTz !== undefined;
+    const scheduleTimezone = tzProvided ? (0, publicationSafety_1.assertValidTimezone)(String(rawTz)) : undefined;
+    const consentRaw = data.directory_visible_consent !== undefined
+        ? data.directory_visible_consent
+        : data.directoryVisibleConsent;
+    const consentProvided = consentRaw !== undefined;
+    const nextConsent = consentProvided ? Boolean(consentRaw) : undefined;
+    // Legacy is_discoverable may still be sent by older onboarding clients; never elevate
+    // directory_visible_consent from is_discoverable.
     const requestedDiscoverable = data.is_discoverable ?? data.isDiscoverable;
     const normalizedDiscoverable = requestedDiscoverable === undefined || requestedDiscoverable === null
         ? null
         : Boolean(requestedDiscoverable);
-    const result = await config_1.default.query(`INSERT INTO caregiver_profiles (
-       user_id,
-       years_of_experience,
-       specializations,
-       languages_spoken,
-       availability_types,
-       service_radius_km,
-       max_patients,
-       hourly_rate,
-       daily_rate,
-       bio,
-       is_discoverable,
-       professional_role,
-       dementia_experience_years,
-       has_dementia_training,
-       care_capabilities,
-       qualifications,
-       service_city
-     )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11, FALSE),$12,$13,$14,$15,$16,$17)
-     ON CONFLICT (user_id) DO UPDATE SET
-       years_of_experience       = EXCLUDED.years_of_experience,
-       specializations           = EXCLUDED.specializations,
-       languages_spoken          = EXCLUDED.languages_spoken,
-       availability_types        = EXCLUDED.availability_types,
-       service_radius_km         = EXCLUDED.service_radius_km,
-       max_patients              = EXCLUDED.max_patients,
-       hourly_rate               = EXCLUDED.hourly_rate,
-       daily_rate                = EXCLUDED.daily_rate,
-       bio                       = EXCLUDED.bio,
-       is_discoverable           = COALESCE($11, caregiver_profiles.is_discoverable),
-       professional_role         = COALESCE(EXCLUDED.professional_role, caregiver_profiles.professional_role),
-       dementia_experience_years = COALESCE(EXCLUDED.dementia_experience_years, caregiver_profiles.dementia_experience_years),
-       has_dementia_training     = COALESCE(EXCLUDED.has_dementia_training, caregiver_profiles.has_dementia_training),
-       care_capabilities         = COALESCE(EXCLUDED.care_capabilities, caregiver_profiles.care_capabilities),
-       qualifications            = COALESCE(EXCLUDED.qualifications, caregiver_profiles.qualifications),
-       service_city              = COALESCE(EXCLUDED.service_city, caregiver_profiles.service_city),
-       updated_at                = NOW()
-     RETURNING *`, [
-        userId,
-        data.years_of_experience ?? data.yearsExperience ?? 0,
-        data.specializations ?? data.specs ?? [],
-        data.languages_spoken ?? data.languagesSpoken ?? [],
-        data.availability_types ?? data.availabilityTypes ?? [],
-        data.service_radius_km ?? data.serviceRadiusKm ?? 10,
-        data.max_patients ?? data.maxPatients ?? 3,
-        data.hourly_rate ?? data.hourlyRate ?? null,
-        data.daily_rate ?? data.dailyRate ?? null,
-        data.bio ?? data.aboutMe ?? null,
-        normalizedDiscoverable,
-        data.professional_role ?? data.professionalRole ?? null,
-        data.dementia_experience_years ?? data.dementiaExperienceYears ?? 0,
-        data.has_dementia_training ?? data.hasDementiaTraining ?? false,
-        data.care_capabilities ?? data.careCapabilities ?? [],
-        JSON.stringify(data.qualifications ?? []),
-        data.service_city ?? data.serviceCity ?? null,
-    ]);
-    await config_1.default.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`, [userId]);
-    const row = result.rows[0];
-    return {
-        ...row,
-        professionalRole: row.professional_role,
-        yearsExperience: row.years_of_experience,
-        dementiaExperienceYears: row.dementia_experience_years,
-        hasDementiaTraining: row.has_dementia_training,
-        careCapabilities: row.care_capabilities,
-        specializations: row.specializations,
-        qualifications: row.qualifications,
-        languagesSpoken: row.languages_spoken,
-        availabilityTypes: row.availability_types,
-        serviceCity: row.service_city,
-        serviceRadiusKm: row.service_radius_km,
-        maxPatients: row.max_patients,
-        hourlyRate: row.hourly_rate,
-        dailyRate: row.daily_rate,
-        aboutMe: row.bio,
-        isDiscoverable: row.is_discoverable,
-        verificationStatus: row.verification_status,
-        isVerified: row.is_verified,
-    };
-}
-async function getCaregiverProfile(caregiverId, requestingUserId) {
-    const isSelf = !!(requestingUserId && requestingUserId === caregiverId);
-    const result = await config_1.default.query(`SELECT cp.*, u.name, u.photo_url, u.city, u.preferred_language
-     FROM caregiver_profiles cp
-     JOIN users u ON u.id = cp.user_id
-     WHERE cp.user_id = $1
-       AND u.is_active = TRUE
-       AND u.deleted_at IS NULL
-       ${isSelf ? '' : 'AND cp.is_discoverable = TRUE'}`, [caregiverId]);
-    if (!result.rows[0])
-        throw new AppError_1.AppError('NOT_FOUND', 'Caregiver profile not found or not discoverable', 404);
-    const row = result.rows[0];
-    return {
-        ...row,
-        preferred_language: (0, languages_1.resolvePreferredLanguage)(row.preferred_language),
-        rating: row.rating_count > 0 && row.rating != null ? parseFloat(row.rating) : null,
-        ratingCount: parseInt(row.rating_count, 10) || 0,
-        professionalRole: row.professional_role,
-        yearsExperience: row.years_of_experience,
-        dementiaExperienceYears: row.dementia_experience_years,
-        hasDementiaTraining: row.has_dementia_training,
-        careCapabilities: row.care_capabilities,
-        specializations: row.specializations,
-        qualifications: row.qualifications,
-        languagesSpoken: row.languages_spoken,
-        availabilityTypes: row.availability_types,
-        serviceCity: row.service_city,
-        serviceRadiusKm: row.service_radius_km,
-        maxPatients: row.max_patients,
-        hourlyRate: row.hourly_rate,
-        dailyRate: row.daily_rate,
-        aboutMe: row.bio,
-        isDiscoverable: row.is_discoverable,
-        verificationStatus: row.verification_status,
-        isVerified: row.is_verified,
-    };
-}
-// ─── Family Profile ──────────────────────────────────────────────────────────
-async function upsertFamilyProfile(userId, data) {
+    const client = await config_1.default.connect();
     try {
-        const result = await config_1.default.query(`INSERT INTO family_profiles (
-         user_id,
-         relation_label,
-         proximity,
-         involvement_interests,
-         avatar_url,
-         notify_on_breach,
-         notify_on_missed_critical,
-         notify_on_sos,
-         notify_on_daily_digest,
-         digest_frequency,
-         whatsapp_number
+        await client.query('BEGIN');
+        const userRes = await client.query(`SELECT u.id, u.name, u.city, u.photo_url, u.preferred_language, u.is_active, u.deleted_at, cp.*
+       FROM users u
+       LEFT JOIN caregiver_profiles cp ON cp.user_id = u.id
+       WHERE u.id = $1 AND u.role = 'CAREGIVER' AND u.is_active = TRUE AND u.deleted_at IS NULL
+       FOR UPDATE OF u`, [userId]);
+        const existing = userRes.rows[0];
+        if (!existing) {
+            throw new AppError_1.AppError('NOT_FOUND', 'Caregiver account not found', 404);
+        }
+        const yearsExp = data.years_of_experience ?? data.yearsExperience ?? existing.years_of_experience ?? 0;
+        const dementiaExp = data.dementia_experience_years ??
+            data.dementiaExperienceYears ??
+            existing.dementia_experience_years ??
+            0;
+        if (dementiaExp > yearsExp) {
+            throw new AppError_1.AppError('VALIDATION_ERROR', 'Dementia experience cannot exceed total experience', 422);
+        }
+        const nextRole = data.professional_role !== undefined || data.professionalRole !== undefined
+            ? (0, careTaxonomy_1.normalizeRoleId)(data.professional_role ?? data.professionalRole ?? null)
+            : existing.professional_role ?? null;
+        const nextSpecs = data.specializations !== undefined || data.specs !== undefined
+            ? (0, careTaxonomy_1.normalizeWithAlias)(data.specializations ?? data.specs ?? [], careTaxonomy_1.SPECIALIZATION_ALIASES)
+            : existing.specializations ?? [];
+        const nextLangs = data.languages_spoken !== undefined || data.languagesSpoken !== undefined
+            ? (data.languages_spoken ?? data.languagesSpoken ?? [])
+            : existing.languages_spoken ?? [];
+        const nextAvailTypes = data.availability_types !== undefined || data.availabilityTypes !== undefined
+            ? (0, careTaxonomy_1.normalizeWithAlias)(data.availability_types ?? data.availabilityTypes ?? [], careTaxonomy_1.SHIFT_ALIASES)
+            : existing.availability_types ?? [];
+        const nextCaps = data.care_capabilities !== undefined || data.careCapabilities !== undefined
+            ? (0, careTaxonomy_1.normalizeWithAlias)(data.care_capabilities ?? data.careCapabilities ?? [], careTaxonomy_1.CAPABILITY_ALIASES)
+            : existing.care_capabilities ?? [];
+        const nextQuals = data.qualifications !== undefined
+            ? (0, servicesAndAvailability_service_1.sanitizeQualificationsSelfReported)(data.qualifications)
+            : (0, servicesAndAvailability_service_1.sanitizeQualificationsSelfReported)(existing.qualifications);
+        const nextRadius = data.service_radius_km ?? data.serviceRadiusKm ?? existing.service_radius_km ?? 10;
+        const nextMaxPatients = data.max_patients ?? data.maxPatients ?? existing.max_patients ?? 3;
+        const nextHourlyRate = data.hourly_rate !== undefined || data.hourlyRate !== undefined
+            ? (data.hourly_rate ?? data.hourlyRate ?? null)
+            : existing.hourly_rate != null
+                ? Number(existing.hourly_rate)
+                : null;
+        const nextDailyRate = data.daily_rate !== undefined || data.dailyRate !== undefined
+            ? (data.daily_rate ?? data.dailyRate ?? null)
+            : existing.daily_rate != null
+                ? Number(existing.daily_rate)
+                : null;
+        const nextHasTraining = data.has_dementia_training ??
+            data.hasDementiaTraining ??
+            existing.has_dementia_training ??
+            false;
+        const nextCity = data.service_city !== undefined || data.serviceCity !== undefined
+            ? (data.service_city ?? data.serviceCity ?? null)
+            : existing.service_city ?? null;
+        const nextHeadline = headlineProvided ? rawHeadline : existing.headline ?? null;
+        const nextBio = bioProvided ? cleanBio : existing.bio ?? null;
+        const nextTransport = transportProvided
+            ? normalizedTransport
+            : existing.transportation_mode ?? null;
+        const nextAvailStatus = availStatusProvided
+            ? rawAvailStatus
+            : existing.availability_status ?? null;
+        const nextTimezone = tzProvided
+            ? scheduleTimezone
+            : existing.schedule_timezone ?? 'Asia/Kolkata';
+        const nextDirectoryConsent = consentProvided
+            ? Boolean(nextConsent)
+            : Boolean(existing.directory_visible_consent ?? false);
+        if (nextDirectoryConsent) {
+            if ((existing.publication_review_status ?? 'ACTIVE') !== 'ACTIVE') {
+                throw new AppError_1.AppError('PROFILE_UNDER_REVIEW', 'Your caregiver profile is currently under review', 403);
+            }
+            const readiness = (0, servicesAndAvailability_service_1.evaluateCaregiverProfileReadiness)(existing, {
+                professional_role: nextRole,
+                bio: nextBio,
+                service_city: nextCity,
+                languages_spoken: nextLangs,
+                directory_visible_consent: true,
+                availability_status: nextAvailStatus,
+                publication_review_status: existing.publication_review_status ?? 'ACTIVE',
+            }, 1);
+            if (!readiness.profileComplete) {
+                throw new AppError_1.AppError('INCOMPLETE_DISCOVERY_PROFILE', `Cannot enable directory visibility consent until mandatory profile fields are completed: ${readiness.missingRequirements.filter((m) => ['NAME', 'PROFESSIONAL_ROLE', 'BIO_MIN_20_CHARS', 'SERVICE_CITY', 'LANGUAGES_SPOKEN'].includes(m)).join(', ')}`, 422);
+            }
+        }
+        const result = await client.query(`INSERT INTO caregiver_profiles (
+         user_id, years_of_experience, specializations, languages_spoken,
+         availability_types, service_radius_km, max_patients, hourly_rate, daily_rate,
+         bio, is_discoverable, professional_role, dementia_experience_years,
+         has_dementia_training, care_capabilities, qualifications, service_city,
+         headline, transportation_mode, availability_status, schedule_timezone,
+         directory_visible_consent, directory_consent_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       VALUES (
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11, FALSE),$12,$13,$14,$15,$16,$17,
+         $18,$19,$20,$21,$22,
+         CASE WHEN $22 = TRUE THEN NOW() ELSE NULL END
+       )
        ON CONFLICT (user_id) DO UPDATE SET
-         relation_label            = COALESCE(EXCLUDED.relation_label, family_profiles.relation_label),
-         proximity                 = COALESCE(EXCLUDED.proximity, family_profiles.proximity),
-         involvement_interests     = COALESCE(EXCLUDED.involvement_interests, family_profiles.involvement_interests),
-         avatar_url                = COALESCE(EXCLUDED.avatar_url, family_profiles.avatar_url),
-         notify_on_breach          = COALESCE(EXCLUDED.notify_on_breach, family_profiles.notify_on_breach),
-         notify_on_missed_critical = COALESCE(EXCLUDED.notify_on_missed_critical, family_profiles.notify_on_missed_critical),
-         notify_on_sos             = COALESCE(EXCLUDED.notify_on_sos, family_profiles.notify_on_sos),
-         notify_on_daily_digest    = COALESCE(EXCLUDED.notify_on_daily_digest, family_profiles.notify_on_daily_digest),
-         digest_frequency          = COALESCE(EXCLUDED.digest_frequency, family_profiles.digest_frequency),
-         whatsapp_number           = COALESCE(EXCLUDED.whatsapp_number, family_profiles.whatsapp_number),
+         years_of_experience       = EXCLUDED.years_of_experience,
+         specializations           = EXCLUDED.specializations,
+         languages_spoken          = EXCLUDED.languages_spoken,
+         availability_types        = EXCLUDED.availability_types,
+         service_radius_km         = EXCLUDED.service_radius_km,
+         max_patients              = EXCLUDED.max_patients,
+         hourly_rate               = EXCLUDED.hourly_rate,
+         daily_rate                = EXCLUDED.daily_rate,
+         bio                       = EXCLUDED.bio,
+         is_discoverable           = COALESCE($11, caregiver_profiles.is_discoverable),
+         professional_role         = EXCLUDED.professional_role,
+         dementia_experience_years = EXCLUDED.dementia_experience_years,
+         has_dementia_training     = EXCLUDED.has_dementia_training,
+         care_capabilities         = EXCLUDED.care_capabilities,
+         qualifications            = EXCLUDED.qualifications,
+         service_city              = EXCLUDED.service_city,
+         headline                  = EXCLUDED.headline,
+         transportation_mode       = EXCLUDED.transportation_mode,
+         availability_status       = EXCLUDED.availability_status,
+         schedule_timezone         = EXCLUDED.schedule_timezone,
+         directory_visible_consent = EXCLUDED.directory_visible_consent,
+         directory_consent_at      = CASE
+           WHEN EXCLUDED.directory_visible_consent = TRUE THEN COALESCE(caregiver_profiles.directory_consent_at, NOW())
+           ELSE caregiver_profiles.directory_consent_at
+         END,
          updated_at                = NOW()
        RETURNING *`, [
             userId,
-            data.relation_label ?? null,
-            data.proximity ?? null,
-            data.involvement_interests ?? [],
-            data.avatar_url ?? null,
-            data.notify_on_breach ?? true,
-            data.notify_on_missed_critical ?? true,
-            data.notify_on_sos ?? true,
-            data.notify_on_daily_digest ?? true,
-            data.digest_frequency ?? 'DAILY',
-            data.whatsapp_number ?? null,
+            yearsExp,
+            nextSpecs,
+            nextLangs,
+            nextAvailTypes,
+            nextRadius,
+            nextMaxPatients,
+            nextHourlyRate,
+            nextDailyRate,
+            nextBio,
+            normalizedDiscoverable,
+            nextRole,
+            dementiaExp,
+            nextHasTraining,
+            nextCaps,
+            JSON.stringify(nextQuals),
+            nextCity,
+            nextHeadline,
+            nextTransport,
+            nextAvailStatus,
+            nextTimezone,
+            nextDirectoryConsent,
         ]);
-        await config_1.default.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`, [userId]);
-        return result.rows[0];
+        await client.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`, [userId]);
+        const pubRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM caregiver_services
+       WHERE caregiver_id = $1 AND is_published = TRUE AND archived_at IS NULL`, [userId]);
+        await client.query('COMMIT');
+        const row = { ...existing, ...result.rows[0], user_id: userId };
+        const mapped = (0, servicesAndAvailability_service_1.mapSelfCaregiverUserRow)(row);
+        const readiness = (0, servicesAndAvailability_service_1.evaluateCaregiverProfileReadiness)(existing, row, pubRes.rows[0]?.cnt ?? 0);
+        return { ...mapped, readiness };
     }
     catch (err) {
-        console.warn('[users.service] upsertFamilyProfile notice:', err?.message);
-        return null;
+        await client.query('ROLLBACK');
+        throw err;
     }
+    finally {
+        client.release();
+    }
+}
+async function updateCaregiverVisibility(userId, data) {
+    const requestedConsent = data.directory_visible_consent !== undefined
+        ? data.directory_visible_consent
+        : data.directoryVisibleConsent;
+    const requestedAvailStatus = data.availability_status !== undefined ? data.availability_status : data.availabilityStatus;
+    const client = await config_1.default.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`INSERT INTO caregiver_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING`, [userId]);
+        const res = await client.query(`SELECT u.id, u.name, u.city, u.is_active, u.deleted_at, cp.*
+       FROM users u
+       JOIN caregiver_profiles cp ON cp.user_id = u.id
+       WHERE u.id = $1 AND u.role = 'CAREGIVER'
+       FOR UPDATE OF cp`, [userId]);
+        const row = res.rows[0];
+        if (!row || !row.is_active || row.deleted_at) {
+            throw new AppError_1.AppError('NOT_FOUND', 'Caregiver profile not found', 404);
+        }
+        const nextConsent = requestedConsent !== undefined ? Boolean(requestedConsent) : Boolean(row.directory_visible_consent);
+        const nextAvailStatus = requestedAvailStatus !== undefined ? requestedAvailStatus : row.availability_status ?? null;
+        if (nextConsent) {
+            if ((row.publication_review_status ?? 'ACTIVE') !== 'ACTIVE') {
+                throw new AppError_1.AppError('PROFILE_UNDER_REVIEW', 'Profile is currently under review and cannot be made public', 403);
+            }
+            const readinessCheck = (0, servicesAndAvailability_service_1.evaluateCaregiverProfileReadiness)(row, { ...row, directory_visible_consent: true, availability_status: nextAvailStatus }, 1);
+            if (!readinessCheck.profileComplete) {
+                throw new AppError_1.AppError('INCOMPLETE_DISCOVERY_PROFILE', `Complete mandatory profile fields before enabling directory visibility consent: ${readinessCheck.missingRequirements.filter((m) => ['NAME', 'PROFESSIONAL_ROLE', 'BIO_MIN_20_CHARS', 'SERVICE_CITY', 'LANGUAGES_SPOKEN'].includes(m)).join(', ')}`, 422);
+            }
+        }
+        const updatedRes = await client.query(`UPDATE caregiver_profiles
+       SET directory_visible_consent = $2,
+           directory_consent_at = CASE
+             WHEN $2 = TRUE THEN COALESCE(directory_consent_at, NOW())
+             ELSE directory_consent_at
+           END,
+           availability_status = $3,
+           updated_at = NOW()
+       WHERE user_id = $1
+       RETURNING directory_visible_consent, directory_consent_at, availability_status, publication_review_status`, [userId, nextConsent, nextAvailStatus]);
+        const svcRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM caregiver_services
+       WHERE caregiver_id = $1 AND is_published = TRUE AND archived_at IS NULL`, [userId]);
+        await client.query('COMMIT');
+        const updated = updatedRes.rows[0];
+        const publishedServicesCount = svcRes.rows[0]?.cnt ?? 0;
+        const readiness = (0, servicesAndAvailability_service_1.evaluateCaregiverProfileReadiness)(row, { ...row, ...updated }, publishedServicesCount);
+        return {
+            directoryVisibleConsent: Boolean(updated.directory_visible_consent),
+            directoryConsentAt: updated.directory_consent_at
+                ? new Date(updated.directory_consent_at).toISOString()
+                : null,
+            availabilityStatus: updated.availability_status ?? null,
+            publishedServicesCount,
+            readiness,
+        };
+    }
+    catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+    }
+    finally {
+        client.release();
+    }
+}
+async function getCaregiverProfile(caregiverId, requestingUser, targetPatientId) {
+    const requesterId = typeof requestingUser === 'string' ? requestingUser : requestingUser?.id;
+    const requesterRole = typeof requestingUser === 'string' ? undefined : requestingUser?.role;
+    const isSelf = !!(requesterId && requesterId === caregiverId);
+    if (!requesterId) {
+        throw new AppError_1.AppError('UNAUTHORIZED', 'Authentication is required', 401);
+    }
+    let hasActiveCircleShare = false;
+    if (!isSelf) {
+        if (requesterRole && requesterRole !== 'PATIENT' && requesterRole !== 'FAMILY') {
+            throw new AppError_1.AppError('ROLE_NOT_PERMITTED', 'Caregiver profiles are not viewable by other caregivers', 403);
+        }
+        const sharedRes = await config_1.default.query(`SELECT 1
+       FROM caregiver_relationships cr
+       JOIN care_circles cc ON cc.id = cr.circle_id AND cc.terminated_at IS NULL
+       WHERE cr.caregiver_id = $1
+         AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+         AND (
+           cc.owner_id = $2
+           OR EXISTS (SELECT 1 FROM care_circle_members m WHERE m.circle_id = cc.id AND m.user_id = $2)
+           OR EXISTS (
+             SELECT 1 FROM patient_assignments pa
+             WHERE pa.relationship_id = cr.id AND pa.patient_id = $2 AND pa.is_active = TRUE
+           )
+         )
+       LIMIT 1`, [caregiverId, requesterId]);
+        hasActiveCircleShare = sharedRes.rows.length > 0;
+        if (!hasActiveCircleShare) {
+            const { validateDiscoveryAccess } = await Promise.resolve().then(() => __importStar(require('../discovery/discovery.service')));
+            const actor = { id: requesterId, role: (requesterRole || 'PATIENT') };
+            await validateDiscoveryAccess(actor, targetPatientId);
+        }
+    }
+    const publicVisibilityGuard = isSelf || hasActiveCircleShare
+        ? ''
+        : `AND cp.directory_visible_consent = TRUE
+         AND cp.availability_status IS DISTINCT FROM 'PAUSED'
+         AND cp.publication_review_status = 'ACTIVE'
+         AND EXISTS (
+           SELECT 1 FROM caregiver_services cs
+           WHERE cs.caregiver_id = cp.user_id
+             AND cs.is_published = TRUE
+             AND cs.archived_at IS NULL
+             AND cs.publication_review_status IN ('PENDING_AUTO_CHECK', 'APPROVED')
+         )`;
+    const result = await config_1.default.query(`SELECT cp.user_id, cp.headline, cp.years_of_experience, cp.specializations, cp.languages_spoken,
+            cp.availability_types, cp.service_radius_km, cp.max_patients,
+            cp.hourly_rate, cp.daily_rate, cp.bio, cp.directory_visible_consent, cp.directory_consent_at,
+            cp.transportation_mode, cp.availability_status, cp.schedule_timezone, cp.publication_review_status,
+            cp.professional_role, cp.dementia_experience_years, cp.care_capabilities,
+            cp.qualifications, cp.has_dementia_training, cp.service_city, cp.updated_at,
+            u.name, u.photo_url, u.city, u.preferred_language
+     FROM caregiver_profiles cp
+     JOIN users u ON u.id = cp.user_id
+     WHERE cp.user_id = $1
+       AND u.role = 'CAREGIVER'
+       AND u.is_active = TRUE
+       AND u.deleted_at IS NULL
+       ${publicVisibilityGuard}`, [caregiverId]);
+    if (!result.rows[0])
+        throw new AppError_1.AppError('NOT_FOUND', 'Caregiver profile not found or not discoverable', 404);
+    const row = result.rows[0];
+    const publicProfile = {
+        user_id: row.user_id,
+        caregiverId: row.user_id,
+        name: row.name,
+        photo_url: row.photo_url || null,
+        photoUrl: row.photo_url || null,
+        headline: row.headline || null,
+        city: row.service_city || row.city || null,
+        preferred_language: (0, languages_1.resolvePreferredLanguage)(row.preferred_language),
+        professional_role: row.professional_role ? (0, careTaxonomy_1.normalizeRoleId)(row.professional_role) : null,
+        professionalRole: row.professional_role ? (0, careTaxonomy_1.normalizeRoleId)(row.professional_role) : null,
+        years_of_experience: row.years_of_experience ?? 0,
+        yearsExperience: row.years_of_experience ?? 0,
+        dementia_experience_years: row.dementia_experience_years ?? 0,
+        dementiaExperienceYears: row.dementia_experience_years ?? 0,
+        has_dementia_training: Boolean(row.has_dementia_training),
+        hasDementiaTraining: Boolean(row.has_dementia_training),
+        care_capabilities: row.care_capabilities || [],
+        careCapabilities: row.care_capabilities || [],
+        specializations: row.specializations || [],
+        qualifications: (0, servicesAndAvailability_service_1.sanitizeQualificationsSelfReported)(row.qualifications),
+        languages_spoken: row.languages_spoken || [],
+        languagesSpoken: row.languages_spoken || [],
+        availability_types: row.availability_types || [],
+        availabilityTypes: row.availability_types || [],
+        transportation_mode: row.transportation_mode ?? null,
+        transportationMode: row.transportation_mode ?? null,
+        availability_status: row.availability_status ?? null,
+        availabilityStatus: row.availability_status ?? null,
+        schedule_timezone: row.schedule_timezone || 'Asia/Kolkata',
+        scheduleTimezone: row.schedule_timezone || 'Asia/Kolkata',
+        service_city: row.service_city || row.city || null,
+        serviceCity: row.service_city || row.city || null,
+        service_radius_km: row.service_radius_km ?? 10,
+        serviceRadiusKm: row.service_radius_km ?? 10,
+        hourly_rate: row.hourly_rate != null ? parseFloat(row.hourly_rate) : null,
+        hourlyRate: row.hourly_rate != null ? parseFloat(row.hourly_rate) : null,
+        daily_rate: row.daily_rate != null ? parseFloat(row.daily_rate) : null,
+        dailyRate: row.daily_rate != null ? parseFloat(row.daily_rate) : null,
+        bio: row.bio || null,
+        aboutMe: row.bio || null,
+        qualification_source: 'SELF_REPORTED',
+        updated_at: row.updated_at,
+    };
+    if (isSelf) {
+        publicProfile.max_patients = row.max_patients ?? 3;
+        publicProfile.maxPatients = row.max_patients ?? 3;
+        publicProfile.directory_visible_consent = Boolean(row.directory_visible_consent);
+        publicProfile.directoryVisibleConsent = Boolean(row.directory_visible_consent);
+        publicProfile.directory_consent_at = row.directory_consent_at
+            ? new Date(row.directory_consent_at).toISOString()
+            : null;
+    }
+    return publicProfile;
+}
+// ─── Family Profile ──────────────────────────────────────────────────────────
+async function upsertFamilyProfile(userId, data) {
+    const result = await config_1.default.query(`INSERT INTO family_profiles (
+       user_id,
+       relation_label,
+       proximity,
+       involvement_interests,
+       avatar_url,
+       notify_on_breach,
+       notify_on_missed_critical,
+       notify_on_sos,
+       notify_on_daily_digest,
+       digest_frequency,
+       whatsapp_number
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (user_id) DO UPDATE SET
+       relation_label            = COALESCE(EXCLUDED.relation_label, family_profiles.relation_label),
+       proximity                 = COALESCE(EXCLUDED.proximity, family_profiles.proximity),
+       involvement_interests     = COALESCE(EXCLUDED.involvement_interests, family_profiles.involvement_interests),
+       avatar_url                = COALESCE(EXCLUDED.avatar_url, family_profiles.avatar_url),
+       notify_on_breach          = COALESCE(EXCLUDED.notify_on_breach, family_profiles.notify_on_breach),
+       notify_on_missed_critical = COALESCE(EXCLUDED.notify_on_missed_critical, family_profiles.notify_on_missed_critical),
+       notify_on_sos             = COALESCE(EXCLUDED.notify_on_sos, family_profiles.notify_on_sos),
+       notify_on_daily_digest    = COALESCE(EXCLUDED.notify_on_daily_digest, family_profiles.notify_on_daily_digest),
+       digest_frequency          = COALESCE(EXCLUDED.digest_frequency, family_profiles.digest_frequency),
+       whatsapp_number           = COALESCE(EXCLUDED.whatsapp_number, family_profiles.whatsapp_number),
+       updated_at                = NOW()
+     RETURNING *`, [
+        userId,
+        data.relation_label ?? null,
+        data.proximity ?? null,
+        data.involvement_interests ?? [],
+        data.avatar_url ?? null,
+        data.notify_on_breach ?? true,
+        data.notify_on_missed_critical ?? true,
+        data.notify_on_sos ?? true,
+        data.notify_on_daily_digest ?? true,
+        data.digest_frequency ?? 'DAILY',
+        data.whatsapp_number ?? null,
+    ]);
+    await config_1.default.query(`UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`, [userId]);
+    return result.rows[0];
 }
 // ─── Account Deletion (01-IDENTITY.md §6, 11-ACCOUNT-AND-SETTINGS.md §11) ──────
 async function deleteAccount(userId) {

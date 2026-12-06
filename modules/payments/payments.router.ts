@@ -12,135 +12,26 @@
 
 import { Router, Request, Response } from 'express';
 import { authenticate, requireRoles } from '../../shared/middleware/authenticate';
-import { asyncHandler, ok, created } from '../../shared/utils/response';
+import { asyncHandler } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
-import pool from '../../db/config';
 
 const router = Router();
 router.use(authenticate);
 
-// ─── Subscriptions ────────────────────────────────────────────────────────────
+const paymentsDisabled = asyncHandler(async (_req: Request, _res: Response) => {
+  throw new AppError(
+    'FEATURE_DISABLED',
+    'Payment and subscription features are disabled in this release. Historical records remain preserved.',
+    503,
+  );
+});
 
-/** POST /subscriptions — Disabled pending signed payment gateway webhook verification */
-router.post('/subscriptions',
-  requireRoles('FAMILY'),
-  asyncHandler(async (req: Request, res: Response) => {
-    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
-      throw new AppError(
-        'FEATURE_DISABLED',
-        'Direct subscription activation is disabled pending signed gateway webhook verification.',
-        503,
-      );
-    }
-    const { patient_user_id, tier, razorpay_sub_id } = req.body;
-    if (!patient_user_id || !tier) {
-      throw new AppError('VALIDATION_ERROR', 'patient_user_id and tier are required', 422);
-    }
+router.post('/subscriptions', requireRoles('FAMILY'), paymentsDisabled);
+router.get('/subscriptions/my', requireRoles('FAMILY'), paymentsDisabled);
+router.post('/caregiver/:caregiverId', requireRoles('FAMILY'), paymentsDisabled);
+router.patch('/caregiver/payments/:paymentId/complete', requireRoles('FAMILY'), paymentsDisabled);
+router.get('/caregiver/my-earnings', requireRoles('CAREGIVER'), paymentsDisabled);
 
-    const result = await pool.query(
-      `INSERT INTO subscriptions (family_user_id, patient_user_id, tier, razorpay_sub_id, status)
-       VALUES ($1, $2, $3, $4, 'ACTIVE')
-       ON CONFLICT (family_user_id, patient_user_id)
-         DO UPDATE SET tier = EXCLUDED.tier,
-                       razorpay_sub_id = EXCLUDED.razorpay_sub_id,
-                       status = 'ACTIVE'
-       RETURNING *`,
-      [req.user!.id, patient_user_id, tier, razorpay_sub_id ?? null],
-    );
-
-    created(res, { subscription: result.rows[0] });
-  }),
-);
-
-/** GET /subscriptions/my — Family lists their active subscriptions */
-router.get('/subscriptions/my',
-  requireRoles('FAMILY'),
-  asyncHandler(async (req: Request, res: Response) => {
-    const result = await pool.query(
-      `SELECT s.*, u.name as patient_name, u.photo_url as patient_photo
-       FROM subscriptions s JOIN users u ON u.id = s.patient_user_id
-       WHERE s.family_user_id = $1 ORDER BY s.created_at DESC`,
-      [req.user!.id],
-    );
-    ok(res, { subscriptions: result.rows });
-  }),
-);
-
-// ─── Caregiver Payments ───────────────────────────────────────────────────────
-
-/** POST /caregiver/:caregiverId — Disabled pending signed payment gateway webhook verification */
-router.post('/caregiver/:caregiverId',
-  requireRoles('FAMILY'),
-  asyncHandler(async (req: Request, res: Response) => {
-    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
-      throw new AppError(
-        'FEATURE_DISABLED',
-        'Direct caregiver payment initiation is disabled pending signed gateway webhook verification.',
-        503,
-      );
-    }
-    const { patient_id, amount, razorpay_order_id } = req.body;
-    if (!patient_id || !amount) {
-      throw new AppError('VALIDATION_ERROR', 'patient_id and amount are required', 422);
-    }
-
-    // Platform commission: 10%
-    const commission = parseFloat((amount * 0.10).toFixed(2));
-
-    const result = await pool.query(
-      `INSERT INTO caregiver_payments
-         (from_family_id, to_caregiver_id, patient_id, amount, commission_amount,
-          razorpay_order_id, status)
-       VALUES ($1,$2,$3,$4,$5,$6,'PENDING') RETURNING *`,
-      [req.user!.id, req.params.caregiverId, patient_id, amount, commission, razorpay_order_id ?? null],
-    );
-
-    created(res, { payment: result.rows[0] });
-  }),
-);
-
-/** PATCH /caregiver/payments/:paymentId/complete — Disabled unless direct payment completion is explicitly enabled with owner check */
-router.patch('/caregiver/payments/:paymentId/complete',
-  requireRoles('FAMILY'),
-  asyncHandler(async (req: Request, res: Response) => {
-    if (process.env.ALLOW_DIRECT_PAYMENT_COMPLETION !== 'true') {
-      throw new AppError(
-        'FEATURE_DISABLED',
-        'Direct caregiver payment completion is disabled pending signed gateway webhook verification.',
-        503,
-      );
-    }
-    const result = await pool.query(
-      `UPDATE caregiver_payments SET status = 'COMPLETED', paid_at = NOW()
-       WHERE id = $1 AND from_family_id = $2 RETURNING *`,
-      [req.params.paymentId, req.user!.id],
-    );
-    if (!result.rows[0]) throw new AppError('NOT_FOUND', 'Payment not found', 404);
-    ok(res, { payment: result.rows[0] });
-  }),
-);
-
-/** GET /caregiver/my-earnings — Caregiver views their payment history */
-router.get('/caregiver/my-earnings',
-  requireRoles('CAREGIVER'),
-  asyncHandler(async (req: Request, res: Response) => {
-    const result = await pool.query(
-      `SELECT cp.*, u.name as family_name, p.name as patient_name
-       FROM caregiver_payments cp
-       JOIN users u ON u.id = cp.from_family_id
-       JOIN users p ON p.id  = cp.patient_id
-       WHERE cp.to_caregiver_id = $1 ORDER BY cp.created_at DESC`,
-      [req.user!.id],
-    );
-    ok(res, { payments: result.rows });
-  }),
-);
-
-// ─── Caregiver Discovery ──────────────────────────────────────────────────────
-
-/**
- * GET /caregivers/discover — Disabled legacy alias (use /api/v1/care/discovery/caregivers)
- */
 router.get('/caregivers/discover',
   asyncHandler(async (_req: Request, _res: Response) => {
     throw new AppError(

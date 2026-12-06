@@ -626,6 +626,12 @@ async function mockQuery(sqlRaw, params = []) {
         const cp = store.caregiverProfiles.get(params[0]);
         return { rows: u ? [{ ...u, is_discoverable: cp?.is_discoverable ?? true }] : [] };
     }
+    if (sql.includes('SELECT COUNT(*)::int AS total') && sql.includes('caregiver_profiles cp')) {
+        return { rows: [{ total: 1 }] };
+    }
+    if (sql.includes('FROM caregiver_services cs') || sql.includes('FROM caregiver_availability_slots')) {
+        return { rows: [] };
+    }
     if (sql.includes('FROM users u JOIN caregiver_profiles cp') || sql.includes('FROM caregiver_profiles cp JOIN users u')) {
         const cg = store.users.get(UUIDS.cgListed);
         const cp = store.caregiverProfiles.get(UUIDS.cgListed);

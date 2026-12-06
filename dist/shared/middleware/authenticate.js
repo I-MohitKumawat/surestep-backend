@@ -73,8 +73,8 @@ const authenticate = async (req, res, next) => {
                ON CONFLICT (user_id) DO NOTHING`, [newUser.id, 'Emergency Friend', '+919999999900']);
                     }
                     else if (role === 'CAREGIVER') {
-                        await config_1.default.query(`INSERT INTO caregiver_profiles (user_id, years_of_experience, hourly_rate_inr, specializations, is_discoverable)
-               VALUES ($1, 5, 250, ARRAY['Dementia', 'Alzheimer''s'], TRUE)
+                        await config_1.default.query(`INSERT INTO caregiver_profiles (user_id, years_of_experience, hourly_rate, specializations, is_discoverable)
+               VALUES ($1, 5, 250, ARRAY['alzheimers'], FALSE)
                ON CONFLICT (user_id) DO NOTHING`, [newUser.id]);
                     }
                     else if (role === 'FAMILY') {

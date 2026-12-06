@@ -17,7 +17,7 @@ router.get('/family-digest/patient/:patientId',
   asyncHandler(async (req: Request, res: Response) => {
     const { patientId } = req.params;
 
-    const [state, occurrences, lastAlert, recentSession] = await Promise.all([
+    const [state, occurrences, lastAlert] = await Promise.all([
       pool.query('SELECT * FROM patient_states WHERE patient_id = $1', [patientId]),
       pool.query(
         `SELECT status, COUNT(*) as count FROM routine_occurrences
@@ -30,10 +30,6 @@ router.get('/family-digest/patient/:patientId',
          LEFT JOIN safe_zones sz ON sz.id = sa.safe_zone_id
          WHERE sa.patient_id = $1
          ORDER BY sa.triggered_at DESC LIMIT 1`,
-        [patientId],
-      ),
-      pool.query(
-        `SELECT ca.* FROM cognitive_assessments ca WHERE patient_id = $1 ORDER BY period_start DESC LIMIT 1`,
         [patientId],
       ),
     ]);
@@ -58,7 +54,7 @@ router.get('/family-digest/patient/:patientId',
         patient_state: state.rows[0] ?? null,
         today_tasks: taskSummary,
         last_alert: safeLastAlert,
-        latest_assessment: recentSession.rows[0] ?? null,
+        latest_assessment: null,
       },
     });
   }),

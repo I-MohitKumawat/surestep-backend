@@ -94,9 +94,11 @@ async function runPatientModeAuthSuite() {
        VALUES ($1, $2, $3, $4, 'PATIENT')
        RETURNING *`, [uid, email, phone, `${label} Patient`]);
         const user = userRes.rows[0];
-        // Create patient profile
-        await config_1.default.query(`INSERT INTO patient_profiles (user_id, onboarding_source)
-       VALUES ($1, $2)`, [user.id, onboardingSource]);
+        // Create patient profile matching provenance-driven initial mode & capabilities
+        const careMode = onboardingSource === 'FAMILY' ? 'ASSISTED' : 'SELF';
+        const defaultCap = onboardingSource !== 'FAMILY';
+        await config_1.default.query(`INSERT INTO patient_profiles (user_id, onboarding_source, care_mode, can_manage_own_routines, can_find_caregivers)
+       VALUES ($1, $2, $3, $4, $4)`, [user.id, onboardingSource, careMode, defaultCap]);
         return user;
     }
     async function createTestUser(role, label) {
@@ -139,7 +141,7 @@ async function runPatientModeAuthSuite() {
         node_assert_1.default.strictEqual(res.nextCalled, false, 'next() must NOT be called');
         node_assert_1.default.strictEqual(res.err?.code, 'ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN');
         node_assert_1.default.strictEqual(res.err?.statusCode, 403);
-        node_assert_1.default.match(res.err?.message, /Assisted patients cannot manage routine configurations/);
+        node_assert_1.default.match(res.err?.message, /Routine configuration is currently managed by your care circle/);
     });
     console.log('\n--- 3. Authorized Family Member Authority ---');
     await test('3.1: Authorized Family Member in patient Circle CAN administer routine definitions', async () => {
@@ -278,6 +280,74 @@ async function runPatientModeAuthSuite() {
         node_assert_1.default.strictEqual(famReq.patientId, assistedPatient.id);
         node_assert_1.default.strictEqual(famReq.requesterId, familyOwner.id);
         node_assert_1.default.strictEqual(famReq.status, 'PENDING');
+    });
+    await test('6.6: Family member without Search/Request Caregivers permission is DENIED; assisted patient with retained can_find_caregivers=TRUE is ALLOWED while routine CRUD stays denied', async () => {
+        const circleMember = await createTestUser('FAMILY', 'famMemberNoSearch');
+        await config_1.default.query(`INSERT INTO care_circle_members (circle_id, user_id, role_in_circle)
+       VALUES ($1, $2, 'MEMBER')`, [circle.id, circleMember.id]);
+        try {
+            await (0, discovery_service_1.validateDiscoveryAccess)(circleMember, assistedPatient.id);
+            node_assert_1.default.fail('Family member without Search/Request Caregivers permission must be denied discovery');
+        }
+        catch (err) {
+            node_assert_1.default.strictEqual(err.code, 'TARGET_PATIENT_UNAUTHORIZED');
+            node_assert_1.default.strictEqual(err.statusCode, 403);
+        }
+        try {
+            await (0, care_requests_service_1.createCareRequest)(circleMember, {
+                caregiverId: discoverableCg.id,
+                patientId: assistedPatient.id,
+                scheduleType: 'RECURRING',
+                startDate: new Date(Date.now() + 86400000).toISOString().split('T')[0],
+                daysOfWeek: [1, 3, 5],
+                requestedShifts: ['DAY_SHIFT'],
+                requestedCapabilities: ['medication_prompts'],
+                proposedRateType: 'HOURLY',
+                proposedRateInr: 500,
+            });
+            node_assert_1.default.fail('Family member without Search/Request Caregivers permission must be denied care request');
+        }
+        catch (err) {
+            node_assert_1.default.strictEqual(err.code, 'SEARCH_REQUEST_CAREGIVERS_PERMISSION_REQUIRED');
+            node_assert_1.default.strictEqual(err.statusCode, 403);
+        }
+        // Assisted patient retains can_find_caregivers=TRUE while can_manage_own_routines remains FALSE
+        await config_1.default.query(`UPDATE patient_profiles SET can_find_caregivers = TRUE WHERE user_id = $1`, [assistedPatient.id]);
+        const retainedDisc = await (0, discovery_service_1.validateDiscoveryAccess)(assistedPatient);
+        node_assert_1.default.ok(retainedDisc !== undefined, 'Assisted patient with retained discovery capability can discover caregivers');
+        const routineCheck = await runMiddleware(guard, {
+            body: { patientId: assistedPatient.id },
+            params: { patientId: assistedPatient.id },
+            user: { id: assistedPatient.id, role: 'PATIENT' },
+        });
+        node_assert_1.default.strictEqual(routineCheck.err?.code, 'ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN');
+    });
+    await test('6.7: Terminated caregiver relationship/assignment revokes patient access', async () => {
+        const relCg = await createTestUser('CAREGIVER', 'cgRevoked');
+        const relRes = await config_1.default.query(`INSERT INTO caregiver_relationships (circle_id, caregiver_id, status)
+       VALUES ($1, $2, 'ACTIVE')
+       RETURNING id`, [circle.id, relCg.id]);
+        const assignRes = await config_1.default.query(`INSERT INTO patient_assignments (relationship_id, patient_id, assigned_by, is_active)
+       VALUES ($1, $2, $3, TRUE)
+       RETURNING id`, [relRes.rows[0].id, assistedPatient.id, familyOwner.id]);
+        const { requireActivePatientAssignment } = await Promise.resolve().then(() => __importStar(require('../shared/middleware/careCircleGuards')));
+        const accessGuard = requireActivePatientAssignment('patientId');
+        const activeAccess = await runMiddleware(accessGuard, {
+            params: { patientId: assistedPatient.id },
+            body: {},
+            user: { id: relCg.id, role: 'CAREGIVER' },
+        });
+        node_assert_1.default.strictEqual(activeAccess.nextCalled, true);
+        await config_1.default.query(`UPDATE caregiver_relationships SET status = 'TERMINATED', ended_at = NOW(), termination_reason = 'CAREGIVER_DEPARTED' WHERE id = $1`, [relRes.rows[0].id]);
+        await config_1.default.query(`UPDATE patient_assignments SET is_active = FALSE WHERE id = $1`, [assignRes.rows[0].id]);
+        const revokedAccess = await runMiddleware(accessGuard, {
+            params: { patientId: assistedPatient.id },
+            body: {},
+            user: { id: relCg.id, role: 'CAREGIVER' },
+        });
+        node_assert_1.default.strictEqual(revokedAccess.nextCalled, false);
+        node_assert_1.default.strictEqual(revokedAccess.err?.code, 'CAREGIVER_NOT_ASSIGNED');
+        node_assert_1.default.strictEqual(revokedAccess.err?.statusCode, 403);
     });
     console.log('\n======================================================================');
     console.log(`PATIENT MODE AUTH SUITE COMPLETE: ${passedTests} / ${totalTests} TESTS PASSED!`);

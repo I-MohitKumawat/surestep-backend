@@ -33,6 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.searchServices = searchServices;
 exports.searchCaregivers = searchCaregivers;
 exports.getCaregiverProfile = getCaregiverProfile;
 const zod_1 = require("zod");
@@ -41,6 +42,11 @@ const AppError_1 = require("../../shared/errors/AppError");
 const svc = __importStar(require("./discovery.service"));
 const discovery_types_1 = require("./discovery.types");
 const CaregiverIdParamSchema = zod_1.z.string().uuid({ message: 'Invalid caregiverId UUID format' });
+async function searchServices(req, res) {
+    const queryParams = discovery_types_1.DiscoveryQuerySchema.parse(req.query);
+    const result = await svc.searchServices(queryParams, req.user);
+    (0, response_1.ok)(res, result);
+}
 async function searchCaregivers(req, res) {
     const queryParams = discovery_types_1.DiscoveryQuerySchema.parse(req.query);
     const result = await svc.searchCaregivers(queryParams, req.user);

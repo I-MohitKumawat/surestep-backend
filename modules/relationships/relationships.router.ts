@@ -17,7 +17,7 @@ router.get('/my-caregivers', requireRoles('PATIENT', 'FAMILY'), asyncHandler(ctr
 router.get('/my-family', asyncHandler(ctrl.myFamily));
 
 // Caregiver discovery remains the canonical discovery read surface.
-router.get('/caregivers/search', asyncHandler(ctrl.searchCaregivers));
+router.get('/caregivers/search', requireRoles('PATIENT', 'FAMILY'), asyncHandler(ctrl.searchCaregivers));
 
 // ─── Retired relationship, invitation, and resignation surfaces (410 GONE) ──
 router.all('/caregiver-request', deprecatedRelationshipHandler);
