@@ -53,7 +53,7 @@ async function ensureProfilePhotoTable(): Promise<void> {
   `);
 }
 
-async function canRequesterViewUserPhoto(
+export async function canRequesterViewUserPhoto(
   requesterId: string,
   ownerUserId: string,
 ): Promise<boolean> {
@@ -63,18 +63,43 @@ async function canRequesterViewUserPhoto(
     `SELECT
        EXISTS(
          SELECT 1
-         FROM care_circles c
-         LEFT JOIN care_circle_members m_req ON m_req.circle_id = c.id AND m_req.user_id = $1
-         LEFT JOIN care_circle_members m_own ON m_own.circle_id = c.id AND m_own.user_id = $2
+         FROM users u_req
+         JOIN users u_own ON u_own.id = $2
+         JOIN care_circles c ON c.terminated_at IS NULL
+         LEFT JOIN care_circle_members m_req
+           ON m_req.circle_id = c.id AND m_req.user_id = $1 AND m_req.role_in_circle <> 'CAREGIVER'
+         LEFT JOIN care_circle_members m_own
+           ON m_own.circle_id = c.id AND m_own.user_id = $2 AND m_own.role_in_circle <> 'CAREGIVER'
          LEFT JOIN patient_circle_associations p_req ON p_req.circle_id = c.id AND p_req.patient_id = $1
          LEFT JOIN patient_circle_associations p_own ON p_own.circle_id = c.id AND p_own.patient_id = $2
          LEFT JOIN caregiver_relationships cr_req
            ON cr_req.circle_id = c.id AND cr_req.caregiver_id = $1 AND cr_req.status IN ('ACTIVE', 'NOTICE_PERIOD')
          LEFT JOIN caregiver_relationships cr_own
            ON cr_own.circle_id = c.id AND cr_own.caregiver_id = $2 AND cr_own.status IN ('ACTIVE', 'NOTICE_PERIOD')
-         WHERE c.terminated_at IS NULL
-           AND (c.owner_id = $1 OR m_req.id IS NOT NULL OR p_req.id IS NOT NULL OR cr_req.id IS NOT NULL)
-           AND (c.owner_id = $2 OR m_own.id IS NOT NULL OR p_own.id IS NOT NULL OR cr_own.id IS NOT NULL)
+         WHERE u_req.id = $1
+           AND NOT (u_req.role = 'PATIENT' AND u_own.role = 'PATIENT')
+           AND (
+             (u_req.role <> 'CAREGIVER' AND (c.owner_id = $1 OR m_req.id IS NOT NULL OR p_req.id IS NOT NULL))
+             OR (
+               u_req.role = 'CAREGIVER'
+               AND cr_req.id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM patient_assignments pa_r
+                 WHERE pa_r.relationship_id = cr_req.id AND pa_r.is_active = TRUE
+               )
+             )
+           )
+           AND (
+             (u_own.role <> 'CAREGIVER' AND (c.owner_id = $2 OR m_own.id IS NOT NULL OR p_own.id IS NOT NULL))
+             OR (
+               u_own.role = 'CAREGIVER'
+               AND cr_own.id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM patient_assignments pa_o
+                 WHERE pa_o.relationship_id = cr_own.id AND pa_o.is_active = TRUE
+               )
+             )
+           )
        ) AS shares_circle,
        EXISTS(
          SELECT 1
@@ -87,12 +112,17 @@ async function canRequesterViewUserPhoto(
        EXISTS(
          SELECT 1
          FROM care_requests req
-         LEFT JOIN care_circles c ON c.id = req.circle_id AND c.terminated_at IS NULL
-         LEFT JOIN care_circle_members m ON m.circle_id = c.id AND m.user_id = $1
-         WHERE (
-           (req.caregiver_id = $2 AND (req.requester_id = $1 OR req.patient_id = $1 OR c.owner_id = $1 OR m.id IS NOT NULL))
-           OR (req.caregiver_id = $1 AND (req.requester_id = $2 OR req.patient_id = $2))
-         )
+         LEFT JOIN patient_circle_associations pca ON pca.patient_id = req.patient_id
+         LEFT JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
+         LEFT JOIN care_circle_members m ON m.circle_id = c.id AND m.user_id = $1 AND m.role_in_circle <> 'CAREGIVER'
+         LEFT JOIN circle_permissions p
+           ON p.member_id = m.id AND p.permission_name = 'Search/Request Caregivers' AND p.patient_id IS NULL
+         WHERE req.status IN ('PENDING', 'ACCEPTED')
+           AND (req.status <> 'PENDING' OR req.expires_at > NOW())
+           AND (
+             (req.caregiver_id = $2 AND (req.requester_id = $1 OR req.patient_id = $1 OR c.owner_id = $1 OR p.id IS NOT NULL))
+             OR (req.caregiver_id = $1 AND (req.requester_id = $2 OR req.patient_id = $2))
+           )
        ) AS has_care_request,
        EXISTS(
          SELECT 1
@@ -104,6 +134,7 @@ async function canRequesterViewUserPhoto(
            AND u.deleted_at IS NULL
            AND cp.directory_visible_consent = TRUE
            AND cp.publication_review_status = 'ACTIVE'
+           AND COALESCE(cp.availability_status, 'AVAILABLE') <> 'PAUSED'
            AND EXISTS (
              SELECT 1 FROM caregiver_services cs
              WHERE cs.caregiver_id = u.id

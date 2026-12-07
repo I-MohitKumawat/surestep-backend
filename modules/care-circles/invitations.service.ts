@@ -232,7 +232,9 @@ export class InvitationsService {
 
     // 3. Check single active Circle invariant (user cannot already belong to an active circle)
     const existingMembership = await pool.query(
-      `SELECT m.id FROM care_circle_members m
+      `SELECT id FROM care_circles WHERE owner_id = $1 AND terminated_at IS NULL
+       UNION
+       SELECT m.id FROM care_circle_members m
        JOIN care_circles c ON m.circle_id = c.id
        WHERE m.user_id = $1 AND c.terminated_at IS NULL
        UNION
@@ -264,17 +266,17 @@ export class InvitationsService {
     try {
       await client.query('BEGIN');
 
-      // Re-verify and mark USED atomically
+      // Re-verify expiry and status atomically
       const updateInv = await client.query(
         `UPDATE circle_invitations
          SET status = 'USED', used_at = NOW()
-         WHERE id = $1 AND status = 'ACTIVE'
+         WHERE id = $1 AND status = 'ACTIVE' AND expires_at > NOW()
          RETURNING id`,
         [invitation.id]
       );
 
       if (updateInv.rows.length === 0) {
-        throw new AppError('INVITATION_UNAVAILABLE', 'Invitation is no longer active', 400);
+        throw new AppError('INVITATION_UNAVAILABLE', 'Invitation is expired or no longer active', 400);
       }
 
       const requestRes = await client.query(
@@ -298,8 +300,11 @@ export class InvitationsService {
 
       await this.notifyJoinRequestCreated(invitation.circleId, applicantUserId, user.role);
       return joinRequest;
-    } catch (err) {
+    } catch (err: any) {
       await client.query('ROLLBACK');
+      if (err?.code === '23505') {
+        throw new AppError('PENDING_REQUEST_EXISTS', 'You already have a pending join request for this Care Circle', 409);
+      }
       throw err;
     } finally {
       client.release();

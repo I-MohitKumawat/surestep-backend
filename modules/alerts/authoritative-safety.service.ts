@@ -73,6 +73,7 @@ export class AuthoritativeSafetyService {
   ): Promise<boolean> {
     if (!actor || !patientId) return false;
     if (actor.id === patientId) return true;
+    if (actor.role === 'PATIENT') return false;
 
     const sharingEnabled = await this.getPatientSharingEnabled(patientId);
     if (!sharingEnabled) return false;
@@ -106,7 +107,9 @@ export class AuthoritativeSafetyService {
            c.owner_id = $3
            OR EXISTS (
              SELECT 1 FROM care_circle_members m
-             WHERE m.circle_id = c.id AND m.user_id = $3
+             WHERE m.circle_id = c.id
+               AND m.user_id = $3
+               AND m.role_in_circle <> 'CAREGIVER'
            )
          )
        LIMIT 1`,
@@ -223,7 +226,9 @@ export class AuthoritativeSafetyService {
       console.warn('[AuthoritativeSafetyService] SOS push failed:', err);
     }
 
-    // Dispatch socket broadcast (strip unauthorized/unconsented coordinates)
+    // Dispatch patient-scoped socket broadcasts only (never broadcast patient-specific
+    // alert/SOS data to unfiltered circle rooms; socketRooms ensures authorized Family
+    // members and assigned Caregivers are joined to patient:<patientId>).
     try {
       const { io } = await import('../../server');
       io.to(`patient:${patientId}`).emit('sos:triggered', {
@@ -235,18 +240,8 @@ export class AuthoritativeSafetyService {
         location_access_allowed: patientRoomAlert.location_access_allowed,
         triggeredAt: alert.triggered_at,
       });
-      io.to(`circle:${circleId}`).emit('sos:triggered', {
-        alertId: alert.id,
-        patientId,
-        alertType: 'SOS_MANUAL',
-        lat: null,
-        lng: null,
-        location_access_allowed: false,
-        triggeredAt: alert.triggered_at,
-      });
       io.to(`patient:${patientId}`).emit('alert:new', { alert: patientRoomAlert });
       io.to(`patient:${patientId}`).emit('alert:updated', { alert: patientRoomAlert });
-      io.to(`circle:${circleId}`).emit('alert:new', { alert: circleRoomAlert });
     } catch (_) {}
 
     return {
@@ -329,7 +324,6 @@ export class AuthoritativeSafetyService {
       const { io } = await import('../../server');
       io.to(`patient:${patientId}`).emit('alert:new', { alert: patientRoomAlert });
       io.to(`patient:${patientId}`).emit('alert:updated', { alert: patientRoomAlert });
-      io.to(`circle:${circleId}`).emit('alert:new', { alert: circleRoomAlert });
     } catch (_) {}
 
     return patientRoomAlert;
@@ -402,13 +396,6 @@ export class AuthoritativeSafetyService {
         try {
           const { io } = await import('../../server');
           io.to(`patient:${alert.patient_id}`).emit('alert:response', {
-            alertId,
-            responderId: responderUser.id,
-            responderName: responderUser.name,
-            action: 'IM_RESPONDING',
-            respondedAt: responseRow.created_at,
-          });
-          io.to(`circle:${alert.circle_id}`).emit('alert:response', {
             alertId,
             responderId: responderUser.id,
             responderName: responderUser.name,
@@ -661,12 +648,6 @@ export class AuthoritativeSafetyService {
           resolvedAt: updateRes.rows[0].resolved_at,
           remainingOpenAlerts,
         });
-        io.to(`circle:${alert.circle_id}`).emit('alert:resolved', {
-          alertId,
-          resolvedBy: resolverUser.id,
-          resolvedAt: updateRes.rows[0].resolved_at,
-          remainingOpenAlerts,
-        });
         if (derivedState) {
           io.to(`patient:${alert.patient_id}`).emit('state:change', {
             patient_id: alert.patient_id,
@@ -854,6 +835,9 @@ export class AuthoritativeSafetyService {
    */
   private async assertAuthorizedRecipient(circleId: string, patientId: string, user: User) {
     if (user.id === patientId) return;
+    if (user.role === 'PATIENT') {
+      throw new AppError('FORBIDDEN', 'Patients cannot respond to alerts for another patient', 403);
+    }
 
     if (user.role === 'CAREGIVER') {
       const assignCheck = await pool.query(
@@ -887,7 +871,9 @@ export class AuthoritativeSafetyService {
            c.owner_id = $3
            OR EXISTS (
              SELECT 1 FROM care_circle_members m
-             WHERE m.circle_id = c.id AND m.user_id = $3
+             WHERE m.circle_id = c.id
+               AND m.user_id = $3
+               AND m.role_in_circle <> 'CAREGIVER'
            )
          )
        LIMIT 1`,

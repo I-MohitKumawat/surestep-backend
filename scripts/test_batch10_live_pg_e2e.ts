@@ -299,9 +299,9 @@ async function main() {
     assert.equal(famCircleRes.status, 201);
     const famCircleId = famCircleRes.json.data.id;
 
-    // Caregiver-created Care Circle check
+    // New Caregiver-created Care Circle is restricted -> 403 CAREGIVER_CANNOT_CREATE_CIRCLE
     const cgCircleRes = await reqJson(apiBase, 'POST', '/care-circles', tokCgCreator, { name: 'Caregiver Circle' });
-    assert.equal(cgCircleRes.status, 201);
+    assert.equal(cgCircleRes.status, 403);
 
     const invPatRes = await reqJson(apiBase, 'POST', `/care-circles/${famCircleId}/invitations`, tokFamOwner, {});
     assert.equal(invPatRes.status, 201);

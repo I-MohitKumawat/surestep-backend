@@ -11,6 +11,7 @@ import { invitationsService } from './invitations.service';
 import { permissionsService } from './permissions.service';
 import { caregiverRelationshipsService } from './caregiver-relationships.service';
 import { patientAssignmentsService } from './patient-assignments.service';
+import { capabilityRequestsService } from './capability-requests.service';
 import { CanonicalPermissionName } from './care-circles.types';
 
 export class CareCirclesController {
@@ -98,7 +99,8 @@ export class CareCirclesController {
   async getPatients(req: Request, res: Response, next: NextFunction) {
     try {
       const circleId = req.params.circleId;
-      const patients = await careCirclesService.getCirclePatients(circleId);
+      const actor = req.user ? { id: req.user.id, role: req.user.role } : undefined;
+      const patients = await careCirclesService.getCirclePatients(circleId, actor);
       res.json({ success: true, data: patients });
     } catch (err) {
       next(err);
@@ -294,9 +296,9 @@ export class CareCirclesController {
 
   async suspendCaregiverRelationship(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId } = req.params;
+      const { circleId, relationshipId } = req.params;
       const actorId = req.user!.id;
-      const rel = await caregiverRelationshipsService.suspendRelationship(relationshipId, actorId);
+      const rel = await caregiverRelationshipsService.suspendRelationship(relationshipId, actorId, circleId);
       res.json({ success: true, data: rel });
     } catch (err) {
       next(err);
@@ -305,9 +307,9 @@ export class CareCirclesController {
 
   async restoreCaregiverRelationship(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId } = req.params;
+      const { circleId, relationshipId } = req.params;
       const actorId = req.user!.id;
-      const rel = await caregiverRelationshipsService.restoreRelationship(relationshipId, actorId);
+      const rel = await caregiverRelationshipsService.restoreRelationship(relationshipId, actorId, circleId);
       res.json({ success: true, data: rel });
     } catch (err) {
       next(err);
@@ -316,13 +318,15 @@ export class CareCirclesController {
 
   async submitCaregiverNotice(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId } = req.params;
+      const { circleId, relationshipId } = req.params;
       const caregiverUserId = req.user!.id;
       const { reason, isSafetyException } = req.body;
-      const rel = await caregiverRelationshipsService.submitNotice(relationshipId, caregiverUserId, {
-        reason,
-        isSafetyException,
-      });
+      const rel = await caregiverRelationshipsService.submitNotice(
+        relationshipId,
+        caregiverUserId,
+        { reason, isSafetyException },
+        circleId,
+      );
       res.json({ success: true, data: rel });
     } catch (err) {
       next(err);
@@ -331,13 +335,15 @@ export class CareCirclesController {
 
   async terminateCaregiverRelationship(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId } = req.params;
+      const { circleId, relationshipId } = req.params;
       const actorId = req.user!.id;
       const { reason, notes } = req.body;
-      const rel = await caregiverRelationshipsService.terminateImmediate(relationshipId, actorId, {
-        reason,
-        notes,
-      });
+      const rel = await caregiverRelationshipsService.terminateImmediate(
+        relationshipId,
+        actorId,
+        { reason, notes },
+        circleId,
+      );
       res.json({ success: true, data: rel });
     } catch (err) {
       next(err);
@@ -346,10 +352,15 @@ export class CareCirclesController {
 
   async assignCaregiverToPatient(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId } = req.params;
+      const { circleId, relationshipId } = req.params;
       const actorId = req.user!.id;
       const { patientId } = req.body;
-      const assignment = await patientAssignmentsService.assignCaregiverToPatient(relationshipId, patientId, actorId);
+      const assignment = await patientAssignmentsService.assignCaregiverToPatient(
+        relationshipId,
+        patientId,
+        actorId,
+        circleId,
+      );
       res.status(201).json({ success: true, data: assignment });
     } catch (err) {
       next(err);
@@ -358,9 +369,14 @@ export class CareCirclesController {
 
   async revokeCaregiverAssignment(req: Request, res: Response, next: NextFunction) {
     try {
-      const { relationshipId, patientId } = req.params;
+      const { circleId, relationshipId, patientId } = req.params;
       const actorId = req.user!.id;
-      const assignment = await patientAssignmentsService.revokePatientAssignment(relationshipId, patientId, actorId);
+      const assignment = await patientAssignmentsService.revokePatientAssignment(
+        relationshipId,
+        patientId,
+        actorId,
+        circleId,
+      );
       res.json({ success: true, data: assignment });
     } catch (err) {
       next(err);
@@ -408,8 +424,9 @@ export class CareCirclesController {
   async listSafeZones(req: Request, res: Response, next: NextFunction) {
     try {
       const { circleId } = req.params;
+      const actor = req.user ? { id: req.user.id, role: req.user.role } : undefined;
       const { authoritativeSafeZonesService } = await import('../location/authoritative-safe-zones.service');
-      const zones = await authoritativeSafeZonesService.listCircleSafeZones(circleId);
+      const zones = await authoritativeSafeZonesService.listCircleSafeZones(circleId, actor);
       res.json({ success: true, data: zones });
     } catch (err) {
       next(err);
@@ -474,6 +491,53 @@ export class CareCirclesController {
       const circleId = req.params.circleId;
       const userId = req.user!.id;
       const result = await careCirclesService.leaveCircle(circleId, userId);
+      res.json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // ─── 11. Agreed Patient Capability Change Requests ────────────────────────────
+
+  async listCapabilityRequests(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId } = req.params;
+      const rows = await capabilityRequestsService.listCapabilityChangeRequests(
+        circleId,
+        patientId,
+        { id: req.user!.id, role: req.user!.role },
+      );
+      res.json({ success: true, data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async createCapabilityRequest(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId } = req.params;
+      const created = await capabilityRequestsService.createCapabilityChangeRequest(
+        circleId,
+        patientId,
+        { id: req.user!.id, role: req.user!.role },
+        req.body || {},
+      );
+      res.status(201).json({ success: true, data: created });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async respondCapabilityRequest(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId, requestId } = req.params;
+      const result = await capabilityRequestsService.respondToCapabilityChangeRequest(
+        circleId,
+        patientId,
+        requestId,
+        { id: req.user!.id, role: req.user!.role },
+        req.body?.decision,
+      );
       res.json({ success: true, data: result });
     } catch (err) {
       next(err);

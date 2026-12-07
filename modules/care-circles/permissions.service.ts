@@ -10,6 +10,7 @@
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { CANONICAL_PERMISSIONS, CanonicalPermissionName } from './care-circles.types';
+import { syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 
 export class PermissionsService {
   private async assertPatientsInCircle(circleId: string, patientIds: string[], db: any = pool) {
@@ -98,15 +99,43 @@ export class PermissionsService {
     }
   }
 
+  private async recordAuditLog(
+    db: any,
+    entry: {
+      circleId: string;
+      memberId: string;
+      targetUserId: string;
+      actorId: string;
+      action: 'GRANT' | 'REVOKE' | 'SET_SYNC';
+      permissionName?: string | null;
+      patientId?: string | null;
+      previousState?: any;
+      newState?: any;
+      reason?: string | null;
+    }
+  ) {
+    await db.query(
+      `INSERT INTO circle_permission_audit_logs (
+         circle_id, member_id, target_user_id, actor_id, action,
+         permission_name, patient_id, previous_state, new_state, reason
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)`,
+      [
+        entry.circleId,
+        entry.memberId,
+        entry.targetUserId,
+        entry.actorId,
+        entry.action,
+        entry.permissionName ?? null,
+        entry.patientId ?? null,
+        entry.previousState !== undefined ? JSON.stringify(entry.previousState) : null,
+        entry.newState !== undefined ? JSON.stringify(entry.newState) : null,
+        entry.reason ?? null,
+      ]
+    );
+  }
+
   /**
-   * Grant a canonical delegated permission to a Circle member.
-   * Invariants (03-CARE-CIRCLE.md §9):
-   *   - Strictly the canonical permissions can be delegated.
-   *   - Owner authority is intrinsic; no permission rows for Owner.
-   *   - A member with 'Manage Member Permissions' cannot grant permissions to themselves.
-   *   - A member cannot grant a permission that the granting actor does not possess.
-   *   - Only the Circle Owner can grant 'Manage Member Permissions' itself.
-   *   - Optional `patientId` restricts 'Manage Routines' to one associated patient.
+   * Grant a canonical delegated permission to a Circle member (transactional).
    */
   async grantPermission(
     circleId: string,
@@ -115,7 +144,6 @@ export class PermissionsService {
     permissionName: CanonicalPermissionName,
     patientId?: string | null
   ) {
-    // 1. Validate permission name
     if (!CANONICAL_PERMISSIONS.includes(permissionName)) {
       throw new AppError(
         'INVALID_PERMISSION',
@@ -133,137 +161,164 @@ export class PermissionsService {
       );
     }
 
-    // 2. Fetch Circle and Owner
-    const circleRes = await pool.query('SELECT owner_id, terminated_at FROM care_circles WHERE id = $1', [circleId]);
-    const circle = circleRes.rows[0];
-    if (!circle || circle.terminated_at) {
-      throw new AppError('CIRCLE_NOT_FOUND', 'Active Care Circle not found', 404);
-    }
+    const client = await pool.connect();
+    let grantedRow: any;
+    let notifyTargetUserId = '';
 
-    if (scopedPatientId) {
-      await this.assertPatientsInCircle(circleId, [scopedPatientId]);
-    }
+    try {
+      await client.query('BEGIN');
 
-    // 3. Fetch target member
-    const targetRes = await pool.query(
-      'SELECT id, user_id, role_in_circle FROM care_circle_members WHERE id = $1 AND circle_id = $2',
-      [targetMemberId, circleId]
-    );
-    const targetMember = targetRes.rows[0];
-    if (!targetMember) {
-      throw new AppError('MEMBER_NOT_FOUND', 'Target member not found in this Care Circle', 404);
-    }
-
-    // Target cannot be the Circle Owner (Owner authority is intrinsic)
-    if (targetMember.role_in_circle === 'OWNER' || targetMember.user_id === circle.owner_id) {
-      throw new AppError('OWNER_INTRINSIC_AUTHORITY', 'Circle Owner has intrinsic authority and does not receive permission rows', 400);
-    }
-
-    const targetUserRes = await pool.query('SELECT role FROM users WHERE id = $1', [targetMember.user_id]);
-    const targetUserRole = targetUserRes.rows[0]?.role;
-    if (targetUserRole === 'PATIENT') {
-      throw new AppError(
-        'PATIENT_PERMISSIONS_FORBIDDEN',
-        'Patients cannot receive delegated Circle administration permissions',
-        400
+      const circleRes = await client.query(
+        'SELECT owner_id, terminated_at FROM care_circles WHERE id = $1 FOR UPDATE',
+        [circleId]
       );
-    }
+      const circle = circleRes.rows[0];
+      if (!circle || circle.terminated_at) {
+        throw new AppError('CIRCLE_NOT_FOUND', 'Active Care Circle not found', 404);
+      }
 
-    const isCaregiverTarget =
-      targetMember.role_in_circle === 'CAREGIVER' || targetUserRole === 'CAREGIVER';
-    if (permissionName === 'Manage Routines' && isCaregiverTarget && !scopedPatientId) {
-      throw new AppError(
-        'PATIENT_SCOPE_REQUIRED',
-        'Patient scope ("patientId") is required when granting "Manage Routines" to a caregiver',
-        400
+      if (scopedPatientId) {
+        await this.assertPatientsInCircle(circleId, [scopedPatientId], client);
+      }
+
+      const targetRes = await client.query(
+        `SELECT m.id, m.user_id, m.role_in_circle, u.role as user_role
+         FROM care_circle_members m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.id = $1 AND m.circle_id = $2
+         FOR UPDATE`,
+        [targetMemberId, circleId]
       );
-    }
-    if (permissionName === 'Manage Routines' && isCaregiverTarget && scopedPatientId) {
-      await this.assertCaregiverAssignmentsInCircle(circleId, targetMember.user_id, [scopedPatientId]);
-    }
-
-    // 4. Verify granting actor authority
-    const isOwner = actorId === circle.owner_id;
-
-    if (!isOwner) {
-      // Actor is a delegated member
-      // Rule: Member cannot grant permissions to themselves
-      if (actorId === targetMember.user_id) {
-        throw new AppError('SELF_GRANT_FORBIDDEN', 'A member cannot grant permissions to themselves', 403);
+      const targetMember = targetRes.rows[0];
+      if (!targetMember) {
+        throw new AppError('MEMBER_NOT_FOUND', 'Target member not found in this Care Circle', 404);
       }
 
-      // Rule: Only the Owner can grant 'Manage Member Permissions'
-      if (permissionName === 'Manage Member Permissions') {
+      if (targetMember.role_in_circle === 'OWNER' || targetMember.user_id === circle.owner_id) {
+        throw new AppError('OWNER_INTRINSIC_AUTHORITY', 'Circle Owner has intrinsic authority and does not receive permission rows', 400);
+      }
+
+      const targetUserRole = targetMember.user_role;
+      if (targetUserRole === 'PATIENT') {
         throw new AppError(
-          'OWNER_ONLY_PERMISSION',
-          'Only the Circle Owner can grant "Manage Member Permissions"',
-          403
+          'PATIENT_PERMISSIONS_FORBIDDEN',
+          'Patients cannot receive delegated Circle administration permissions',
+          400
         );
       }
 
-      // Rule: Actor must hold 'Manage Member Permissions'
-      const actorRows = await this.getActorPermissionRows(circleId, actorId);
-      const actorPerms = actorRows.map((r) => r.permission_name);
-
-      if (!actorPerms.includes('Manage Member Permissions')) {
+      const isCaregiverTarget =
+        targetMember.role_in_circle === 'CAREGIVER' || targetUserRole === 'CAREGIVER';
+      if (isCaregiverTarget) {
+        if (permissionName !== 'Manage Routines') {
+          throw new AppError(
+            'CAREGIVER_PERMISSION_FORBIDDEN',
+            'Caregivers can only receive "Manage Routines" as a delegated permission',
+            403
+          );
+        }
+        if (!scopedPatientId) {
+          throw new AppError(
+            'PATIENT_SCOPE_REQUIRED',
+            'Patient scope ("patientId") is required when granting "Manage Routines" to a caregiver',
+            400
+          );
+        }
+        await this.assertCaregiverAssignmentsInCircle(circleId, targetMember.user_id, [scopedPatientId], client);
+      } else if (permissionName === 'Manage Routines' && scopedPatientId) {
         throw new AppError(
-          'FORBIDDEN',
-          'Only the Circle Owner or a member with "Manage Member Permissions" can grant permissions',
-          403
+          'FAMILY_ROUTINE_SCOPE_CIRCLE_ONLY',
+          'Family "Manage Routines" permission must be Circle-scoped rather than patient-scoped',
+          400
         );
       }
 
-      // Rule: A member cannot grant a permission that the granting actor does not possess
-      if (!actorPerms.includes(permissionName)) {
-        throw new AppError(
-          'CANNOT_GRANT_UNHELD_PERMISSION',
-          `Cannot grant "${permissionName}" because you do not hold this permission yourself`,
-          403
-        );
+      const isOwner = actorId === circle.owner_id;
+      if (!isOwner) {
+        if (actorId === targetMember.user_id) {
+          throw new AppError('SELF_GRANT_FORBIDDEN', 'A member cannot grant permissions to themselves', 403);
+        }
+        if (permissionName === 'Manage Member Permissions') {
+          throw new AppError(
+            'OWNER_ONLY_PERMISSION',
+            'Only the Circle Owner can grant "Manage Member Permissions"',
+            403
+          );
+        }
+
+        const actorRows = await this.getActorPermissionRows(circleId, actorId, client);
+        const actorPerms = actorRows.map((r) => r.permission_name);
+        if (!actorPerms.includes('Manage Member Permissions')) {
+          throw new AppError(
+            'FORBIDDEN',
+            'Only the Circle Owner or a member with "Manage Member Permissions" can grant permissions',
+            403
+          );
+        }
+        if (!actorPerms.includes(permissionName)) {
+          throw new AppError(
+            'CANNOT_GRANT_UNHELD_PERMISSION',
+            `Cannot grant "${permissionName}" because you do not hold this permission yourself`,
+            403
+          );
+        }
+        if (permissionName === 'Manage Routines') {
+          this.assertActorRoutineScope(
+            actorRows,
+            scopedPatientId ? [scopedPatientId] : [],
+            !scopedPatientId,
+            'CANNOT_GRANT_OUTSIDE_PATIENT_SCOPE',
+            'Cannot grant "Manage Routines" outside your authorized patient scope'
+          );
+        }
       }
 
-      if (permissionName === 'Manage Routines') {
-        this.assertActorRoutineScope(
-          actorRows,
-          scopedPatientId ? [scopedPatientId] : [],
-          !scopedPatientId,
-          'CANNOT_GRANT_OUTSIDE_PATIENT_SCOPE',
-          'Cannot grant "Manage Routines" outside your authorized patient scope'
-        );
-      }
+      const insertRes = scopedPatientId
+        ? await client.query(
+            `INSERT INTO circle_permissions (member_id, permission_name, patient_id, granted_by)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (member_id, permission_name, patient_id) WHERE patient_id IS NOT NULL
+             DO UPDATE SET granted_by = EXCLUDED.granted_by, granted_at = NOW()
+             RETURNING *`,
+            [targetMemberId, permissionName, scopedPatientId, actorId]
+          )
+        : await client.query(
+            `INSERT INTO circle_permissions (member_id, permission_name, patient_id, granted_by)
+             VALUES ($1, $2, NULL, $3)
+             ON CONFLICT (member_id, permission_name) WHERE patient_id IS NULL
+             DO UPDATE SET granted_by = EXCLUDED.granted_by, granted_at = NOW()
+             RETURNING *`,
+            [targetMemberId, permissionName, actorId]
+          );
+
+      grantedRow = insertRes.rows[0];
+      notifyTargetUserId = targetMember.user_id;
+
+      await this.recordAuditLog(client, {
+        circleId,
+        memberId: targetMemberId,
+        targetUserId: notifyTargetUserId,
+        actorId,
+        action: 'GRANT',
+        permissionName,
+        patientId: scopedPatientId,
+        newState: grantedRow,
+      });
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
 
-    // 5. Insert permission record (supporting both Circle-wide and per-patient Manage Routines)
-    const insertRes = scopedPatientId
-      ? await pool.query(
-          `INSERT INTO circle_permissions (member_id, permission_name, patient_id, granted_by)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (member_id, permission_name, patient_id) WHERE patient_id IS NOT NULL
-           DO UPDATE SET granted_by = EXCLUDED.granted_by, granted_at = NOW()
-           RETURNING *`,
-          [targetMemberId, permissionName, scopedPatientId, actorId]
-        )
-      : await pool.query(
-          `INSERT INTO circle_permissions (member_id, permission_name, patient_id, granted_by)
-           VALUES ($1, $2, NULL, $3)
-           ON CONFLICT (member_id, permission_name) WHERE patient_id IS NULL
-           DO UPDATE SET granted_by = EXCLUDED.granted_by, granted_at = NOW()
-           RETURNING *`,
-          [targetMemberId, permissionName, actorId]
-        );
-
-    await this.notifyPermissionsChanged(circleId, targetMemberId, targetMember.user_id);
-    return insertRes.rows[0];
+    await this.notifyPermissionsChanged(circleId, targetMemberId, notifyTargetUserId);
+    return grantedRow;
   }
 
   /**
-   * Revoke a canonical delegated permission.
-   * Invariants (03-CARE-CIRCLE.md §10):
-   *   - Only Circle Owner can revoke 'Manage Member Permissions'.
-   *   - Circle Owner or member with 'Manage Member Permissions' can revoke other permissions
-   *     they hold themselves.
-   *   - A delegate cannot modify their own permissions.
-   *   - Revocation takes effect immediately.
+   * Revoke a canonical delegated permission (transactional).
    */
   async revokePermission(
     circleId: string,
@@ -280,93 +335,129 @@ export class PermissionsService {
       );
     }
 
-    const circleRes = await pool.query('SELECT owner_id, terminated_at FROM care_circles WHERE id = $1', [circleId]);
-    const circle = circleRes.rows[0];
-    if (!circle || circle.terminated_at) {
-      throw new AppError('CIRCLE_NOT_FOUND', 'Active Care Circle not found', 404);
-    }
+    const client = await pool.connect();
+    let revokedRows: any[] = [];
+    let notifyTargetUserId = '';
 
-    const targetRes = await pool.query(
-      `SELECT m.id, m.user_id, m.role_in_circle, u.role as user_role
-       FROM care_circle_members m
-       JOIN users u ON u.id = m.user_id
-       WHERE m.id = $1 AND m.circle_id = $2`,
-      [targetMemberId, circleId]
-    );
-    const targetMember = targetRes.rows[0];
-    if (!targetMember) {
-      throw new AppError('MEMBER_NOT_FOUND', 'Target member not found in this Care Circle', 404);
-    }
+    try {
+      await client.query('BEGIN');
 
-    if (targetMember.role_in_circle === 'OWNER' || targetMember.user_id === circle.owner_id) {
-      throw new AppError('OWNER_INTRINSIC_AUTHORITY', 'Circle Owner authority is intrinsic and cannot be revoked', 400);
-    }
-    if (targetMember.user_role === 'PATIENT') {
-      throw new AppError(
-        'PATIENT_PERMISSIONS_FORBIDDEN',
-        'Patients cannot hold delegated Circle administration permissions',
-        400
+      const circleRes = await client.query(
+        'SELECT owner_id, terminated_at FROM care_circles WHERE id = $1 FOR UPDATE',
+        [circleId]
       );
+      const circle = circleRes.rows[0];
+      if (!circle || circle.terminated_at) {
+        throw new AppError('CIRCLE_NOT_FOUND', 'Active Care Circle not found', 404);
+      }
+
+      const targetRes = await client.query(
+        `SELECT m.id, m.user_id, m.role_in_circle, u.role as user_role
+         FROM care_circle_members m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.id = $1 AND m.circle_id = $2
+         FOR UPDATE`,
+        [targetMemberId, circleId]
+      );
+      const targetMember = targetRes.rows[0];
+      if (!targetMember) {
+        throw new AppError('MEMBER_NOT_FOUND', 'Target member not found in this Care Circle', 404);
+      }
+
+      if (targetMember.role_in_circle === 'OWNER' || targetMember.user_id === circle.owner_id) {
+        throw new AppError('OWNER_INTRINSIC_AUTHORITY', 'Circle Owner authority is intrinsic and cannot be revoked', 400);
+      }
+      if (targetMember.user_role === 'PATIENT') {
+        throw new AppError(
+          'PATIENT_PERMISSIONS_FORBIDDEN',
+          'Patients cannot hold delegated Circle administration permissions',
+          400
+        );
+      }
+
+      const isOwner = actorId === circle.owner_id;
+      if (!isOwner) {
+        if (targetMember.user_id === actorId) {
+          throw new AppError('SELF_GRANT_FORBIDDEN', 'A member cannot modify their own permissions', 403);
+        }
+        if (permissionName === 'Manage Member Permissions') {
+          throw new AppError(
+            'OWNER_ONLY_PERMISSION',
+            'Only the Circle Owner can revoke "Manage Member Permissions"',
+            403
+          );
+        }
+
+        const actorRows = await this.getActorPermissionRows(circleId, actorId, client);
+        const actorPerms = actorRows.map((row) => row.permission_name);
+        if (!actorPerms.includes('Manage Member Permissions')) {
+          throw new AppError(
+            'FORBIDDEN',
+            'Only the Circle Owner or a member with "Manage Member Permissions" can revoke permissions',
+            403
+          );
+        }
+        if (!actorPerms.includes(permissionName)) {
+          throw new AppError(
+            'CANNOT_REVOKE_UNHELD_PERMISSION',
+            `Cannot revoke "${permissionName}" because you do not hold this permission yourself`,
+            403
+          );
+        }
+        if (permissionName === 'Manage Routines') {
+          this.assertActorRoutineScope(
+            actorRows,
+            patientId ? [patientId] : [],
+            !patientId,
+            'CANNOT_REVOKE_OUTSIDE_PATIENT_SCOPE',
+            'Cannot revoke "Manage Routines" outside your authorized patient scope'
+          );
+        }
+      }
+
+      const delRes = patientId
+        ? await client.query(
+            `DELETE FROM circle_permissions
+             WHERE member_id = $1 AND permission_name = $2 AND patient_id = $3
+             RETURNING *`,
+            [targetMemberId, permissionName, patientId]
+          )
+        : await client.query(
+            `DELETE FROM circle_permissions
+             WHERE member_id = $1 AND permission_name = $2
+             RETURNING *`,
+            [targetMemberId, permissionName]
+          );
+
+      revokedRows = delRes.rows;
+      notifyTargetUserId = targetMember.user_id;
+
+      if (revokedRows.length > 0) {
+        await this.recordAuditLog(client, {
+          circleId,
+          memberId: targetMemberId,
+          targetUserId: notifyTargetUserId,
+          actorId,
+          action: 'REVOKE',
+          permissionName,
+          patientId: patientId ?? null,
+          previousState: revokedRows,
+        });
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
 
-    const isOwner = actorId === circle.owner_id;
-
-    if (!isOwner) {
-      if (targetMember.user_id === actorId) {
-        throw new AppError('SELF_GRANT_FORBIDDEN', 'A member cannot modify their own permissions', 403);
-      }
-
-      if (permissionName === 'Manage Member Permissions') {
-        throw new AppError(
-          'OWNER_ONLY_PERMISSION',
-          'Only the Circle Owner can revoke "Manage Member Permissions"',
-          403
-        );
-      }
-
-      const actorRows = await this.getActorPermissionRows(circleId, actorId);
-      const actorPerms = actorRows.map((row) => row.permission_name);
-      if (!actorPerms.includes('Manage Member Permissions')) {
-        throw new AppError(
-          'FORBIDDEN',
-          'Only the Circle Owner or a member with "Manage Member Permissions" can revoke permissions',
-          403
-        );
-      }
-      if (!actorPerms.includes(permissionName)) {
-        throw new AppError(
-          'CANNOT_REVOKE_UNHELD_PERMISSION',
-          `Cannot revoke "${permissionName}" because you do not hold this permission yourself`,
-          403
-        );
-      }
-      if (permissionName === 'Manage Routines') {
-        this.assertActorRoutineScope(
-          actorRows,
-          patientId ? [patientId] : [],
-          !patientId,
-          'CANNOT_REVOKE_OUTSIDE_PATIENT_SCOPE',
-          'Cannot revoke "Manage Routines" outside your authorized patient scope'
-        );
-      }
+    if (revokedRows.length > 0) {
+      await this.notifyPermissionsChanged(circleId, targetMemberId, notifyTargetUserId);
     }
 
-    const delRes = patientId
-      ? await pool.query(
-          `DELETE FROM circle_permissions
-           WHERE member_id = $1 AND permission_name = $2 AND patient_id = $3 RETURNING id`,
-          [targetMemberId, permissionName, patientId]
-        )
-      : await pool.query(
-          `DELETE FROM circle_permissions WHERE member_id = $1 AND permission_name = $2 RETURNING id`,
-          [targetMemberId, permissionName]
-        );
-
-    if (delRes.rows.length > 0) {
-      await this.notifyPermissionsChanged(circleId, targetMemberId, targetMember.user_id);
-    }
-
-    return { success: true, revoked: delRes.rows.length > 0 };
+    return { success: true, revoked: revokedRows.length > 0 };
   }
 
   /**
@@ -397,40 +488,40 @@ export class PermissionsService {
       return true;
     }
 
-    // Caregiver routine management is strictly patient-scoped (never Circle-wide).
-    if (permissionName === 'Manage Routines' && userRole === 'CAREGIVER' && !patientId) {
-      return false;
+    // Caregiver routine management is strictly patient-scoped and non-self-granted.
+    if (userRole === 'CAREGIVER') {
+      if (permissionName !== 'Manage Routines' || !patientId) {
+        return false;
+      }
+      const cgPermRes = await pool.query(
+        `SELECT p.id
+         FROM circle_permissions p
+         JOIN care_circle_members m ON p.member_id = m.id
+         JOIN caregiver_relationships cr ON cr.circle_id = m.circle_id AND cr.caregiver_id = m.user_id
+         JOIN patient_assignments pa ON pa.relationship_id = cr.id AND pa.patient_id = $3
+         WHERE m.circle_id = $1 AND m.user_id = $2
+           AND p.permission_name = 'Manage Routines'
+           AND p.patient_id = $3
+           AND p.granted_by <> $2
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           AND pa.is_active = TRUE
+         LIMIT 1`,
+        [circleId, userId, patientId]
+      );
+      return cgPermRes.rows.length > 0;
     }
 
-    // Check delegated permission row. Patients never hold delegated Circle authority.
-    const permRes = patientId
-      ? userRole === 'CAREGIVER' && permissionName === 'Manage Routines'
-        ? await pool.query(
-            `SELECT p.id FROM circle_permissions p
-             JOIN care_circle_members m ON p.member_id = m.id
-             JOIN users u ON u.id = m.user_id
-             WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
-               AND u.role <> 'PATIENT'
-               AND p.patient_id = $4`,
-            [circleId, userId, permissionName, patientId]
-          )
-        : await pool.query(
-            `SELECT p.id FROM circle_permissions p
-             JOIN care_circle_members m ON p.member_id = m.id
-             JOIN users u ON u.id = m.user_id
-             WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
-               AND u.role <> 'PATIENT'
-               AND (p.patient_id IS NULL OR p.patient_id = $4)`,
-            [circleId, userId, permissionName, patientId]
-          )
-      : await pool.query(
-          `SELECT p.id FROM circle_permissions p
-           JOIN care_circle_members m ON p.member_id = m.id
-           JOIN users u ON u.id = m.user_id
-           WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
-             AND u.role <> 'PATIENT'`,
-          [circleId, userId, permissionName]
-        );
+    // Check delegated permission row. Only FAMILY members hold administrative permissions.
+    const permRes = await pool.query(
+      `SELECT p.id FROM circle_permissions p
+       JOIN care_circle_members m ON p.member_id = m.id
+       JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = $3
+         AND u.role = 'FAMILY'
+         AND m.role_in_circle <> 'CAREGIVER'
+         AND p.patient_id IS NULL`,
+      [circleId, userId, permissionName]
+    );
 
     return permRes.rows.length > 0;
   }
@@ -588,7 +679,26 @@ export class PermissionsService {
       const toRemove = [...existing].filter((perm) => !requested.has(perm));
       const isCaregiverTarget =
         targetMember.role_in_circle === 'CAREGIVER' || targetMember.user_role === 'CAREGIVER';
-      const syncRoutineScope = requested.has('Manage Routines') && normalizedRoutinePatients !== null;
+
+      if (isCaregiverTarget) {
+        for (const perm of requested) {
+          if (perm !== 'Manage Routines') {
+            throw new AppError(
+              'CAREGIVER_PERMISSION_FORBIDDEN',
+              'Caregivers can only receive "Manage Routines" as a delegated permission',
+              403
+            );
+          }
+        }
+      } else if (requested.has('Manage Routines') && normalizedRoutinePatients !== null && normalizedRoutinePatients.length > 0) {
+        throw new AppError(
+          'FAMILY_ROUTINE_SCOPE_CIRCLE_ONLY',
+          'Family "Manage Routines" permission must be Circle-scoped rather than patient-scoped',
+          400
+        );
+      }
+
+      const syncRoutineScope = isCaregiverTarget && requested.has('Manage Routines') && normalizedRoutinePatients !== null;
 
       if (!isOwner && (toAdd.includes('Manage Routines') || toRemove.includes('Manage Routines') || syncRoutineScope)) {
         const nextRoutineGlobal =
@@ -682,8 +792,23 @@ export class PermissionsService {
         );
       }
 
-      await client.query('COMMIT');
       changed = toAdd.length > 0 || toRemove.length > 0 || syncRoutineScope;
+      if (changed) {
+        await this.recordAuditLog(client, {
+          circleId,
+          memberId: targetMemberId,
+          targetUserId: notifyTargetUserId,
+          actorId,
+          action: 'SET_SYNC',
+          previousState: existingRes.rows,
+          newState: {
+            permissions: [...requested],
+            routinePatientIds: syncRoutineScope ? normalizedRoutinePatients : null,
+          },
+        });
+      }
+
+      await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -703,6 +828,7 @@ export class PermissionsService {
    */
   private async notifyPermissionsChanged(circleId: string, memberId: string, userId: string) {
     try {
+      await syncUserSocketRooms(userId);
       const { io } = await import('../../server');
       io.to(`circle:${circleId}`).emit('circle:permissions_changed', {
         circleId,

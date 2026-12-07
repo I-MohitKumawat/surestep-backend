@@ -22,7 +22,12 @@ export class PatientAssignmentsService {
    *   - Patient must be associated with the same Care Circle.
    *   - Circle membership and caregiver relationship alone do NOT grant patient assignment.
    */
-  async assignCaregiverToPatient(relationshipId: string, patientId: string, actorId: string) {
+  async assignCaregiverToPatient(
+    relationshipId: string,
+    patientId: string,
+    actorId: string,
+    expectedCircleId?: string,
+  ) {
     // 1. Fetch relationship with Circle info
     const relRes = await pool.query(
       `SELECT cr.*, c.owner_id, c.terminated_at as circle_terminated_at
@@ -32,7 +37,7 @@ export class PatientAssignmentsService {
       [relationshipId]
     );
     const rel = relRes.rows[0];
-    if (!rel || rel.circle_terminated_at) {
+    if (!rel || rel.circle_terminated_at || (expectedCircleId && rel.circle_id !== expectedCircleId)) {
       throw new AppError('RELATIONSHIP_NOT_FOUND', 'Caregiver relationship not found or circle terminated', 404);
     }
 
@@ -91,7 +96,12 @@ export class PatientAssignmentsService {
    * Revoke a Caregiver-Patient assignment.
    * Actor must be Circle Owner or hold 'Manage Caregiver Relationships'.
    */
-  async revokePatientAssignment(relationshipId: string, patientId: string, actorId: string) {
+  async revokePatientAssignment(
+    relationshipId: string,
+    patientId: string,
+    actorId: string,
+    expectedCircleId?: string,
+  ) {
     const relRes = await pool.query(
       `SELECT cr.*, c.owner_id, c.terminated_at as circle_terminated_at
        FROM caregiver_relationships cr
@@ -100,7 +110,7 @@ export class PatientAssignmentsService {
       [relationshipId]
     );
     const rel = relRes.rows[0];
-    if (!rel || rel.circle_terminated_at) {
+    if (!rel || rel.circle_terminated_at || (expectedCircleId && rel.circle_id !== expectedCircleId)) {
       throw new AppError('RELATIONSHIP_NOT_FOUND', 'Caregiver relationship not found or circle terminated', 404);
     }
 
@@ -176,6 +186,16 @@ export class PatientAssignmentsService {
   }
 
   private async assertCanManageCaregivers(circleId: string, actorId: string, ownerId: string) {
+    const actorRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [actorId]);
+    const actor = actorRes.rows[0];
+    if (!actor || !actor.is_active || actor.role === 'CAREGIVER' || actor.role === 'PATIENT') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Caregivers and Patients cannot manage patient assignments',
+        403
+      );
+    }
+
     if (actorId === ownerId) {
       return;
     }
@@ -183,14 +203,19 @@ export class PatientAssignmentsService {
     const permRes = await pool.query(
       `SELECT p.id FROM circle_permissions p
        JOIN care_circle_members m ON p.member_id = m.id
-       WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = 'Manage Caregiver Relationships'`,
+       JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = $1 AND m.user_id = $2
+         AND p.permission_name = 'Manage Caregiver Relationships'
+         AND p.patient_id IS NULL
+         AND u.role = 'FAMILY'
+         AND m.role_in_circle <> 'CAREGIVER'`,
       [circleId, actorId]
     );
 
     if (permRes.rows.length === 0) {
       throw new AppError(
         'FORBIDDEN',
-        'Only the Circle Owner or a member with "Manage Caregiver Relationships" can perform this action',
+        'Only the Circle Owner or a Family member with "Manage Caregiver Relationships" can perform this action',
         403
       );
     }

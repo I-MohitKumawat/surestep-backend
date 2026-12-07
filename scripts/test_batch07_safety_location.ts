@@ -114,6 +114,29 @@ function installMockPool() {
       const u = store.users.get(params[0]);
       return { rows: u ? [{ name: u.name }] : [], rowCount: u ? 1 : 0 };
     }
+    if (low.startsWith('select role, is_active, deleted_at from users where id = $1')) {
+      const u = store.users.get(params[0]);
+      return { rows: u ? [{ role: u.role, is_active: u.is_active ?? true, deleted_at: null }] : [], rowCount: u ? 1 : 0 };
+    }
+    if (low.startsWith('select id, role_in_circle from care_circle_members where circle_id = $1 and user_id = $2')) {
+      const m = store.members.find((x) => x.circle_id === params[0] && x.user_id === params[1]);
+      return { rows: m ? [{ id: m.id, role_in_circle: m.role_in_circle }] : [], rowCount: m ? 1 : 0 };
+    }
+    if (low.includes('select id, status from caregiver_relationships where circle_id = $1 and caregiver_id = $2')) {
+      const [cid, cgId] = params;
+      const rel = store.relationships.find((r) => r.circle_id === cid && r.caregiver_id === cgId);
+      return { rows: rel ? [{ id: rel.id, status: rel.status }] : [], rowCount: rel ? 1 : 0 };
+    }
+    if (low.includes('select pa.patient_id from patient_assignments pa join caregiver_relationships cr') && low.includes('cr.circle_id = $1')) {
+      const [cid, cgId] = params;
+      const pids = store.assignments
+        .filter((a) => {
+          const r = store.relationships.find((x) => x.id === a.relationship_id);
+          return a.is_active && r && r.circle_id === cid && r.caregiver_id === cgId && ['ACTIVE', 'NOTICE_PERIOD'].includes(r.status);
+        })
+        .map((a) => ({ patient_id: a.patient_id }));
+      return { rows: pids, rowCount: pids.length };
+    }
 
     // location_sharing_enabled
     if (low.includes('select location_sharing_enabled from patient_profiles where user_id = $1')) {
@@ -202,9 +225,9 @@ function installMockPool() {
         return { rows: pca ? [{ owner_id: c.owner_id, role_in_circle: c.owner_id === circleOrUser ? 'OWNER' : 'MEMBER' }] : [], rowCount: pca ? 1 : 0 };
       }
     }
-    if (low.includes('select 1 from patient_circle_associations where circle_id = $1 and patient_id = $2')) {
-      const ok = store.pca.some((p) => p.circle_id === params[0] && p.patient_id === params[1]);
-      return { rows: ok ? [{ ok: 1 }] : [], rowCount: ok ? 1 : 0 };
+    if (low.includes('select id from patient_circle_associations where circle_id = $1 and patient_id = $2') || low.includes('select 1 from patient_circle_associations where circle_id = $1 and patient_id = $2')) {
+      const p = store.pca.find((p) => p.circle_id === params[0] && p.patient_id === params[1]);
+      return { rows: p ? [{ ok: 1, id: p.id }] : [], rowCount: p ? 1 : 0 };
     }
     if (low.includes('select id from care_circles where owner_id = $1')) {
       return { rows: [], rowCount: 0 };

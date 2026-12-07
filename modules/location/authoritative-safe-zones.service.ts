@@ -284,9 +284,70 @@ export class AuthoritativeSafeZonesService {
   }
 
   /**
-   * 6. List Safe Zones for a Circle
+   * 6. List Safe Zones for a Circle, scoped by caller role.
    */
-  async listCircleSafeZones(circleId: string) {
+  async listCircleSafeZones(circleId: string, actor?: { id: string; role: string }) {
+    if (actor?.role === 'PATIENT') {
+      const res = await pool.query(
+        `SELECT sz.*,
+                COALESCE(
+                  json_agg(
+                    json_build_object(
+                      'patient_id', szm.patient_id,
+                      'patient_name', u.name
+                    )
+                  ) FILTER (WHERE szm.patient_id = $2),
+                  '[]'::json
+                ) as monitored_patients
+         FROM safe_zones sz
+         JOIN safe_zone_monitors szm_self ON sz.id = szm_self.safe_zone_id AND szm_self.patient_id = $2
+         LEFT JOIN safe_zone_monitors szm ON sz.id = szm.safe_zone_id AND szm.patient_id = $2
+         LEFT JOIN users u ON szm.patient_id = u.id
+         WHERE sz.circle_id = $1
+         GROUP BY sz.id
+         ORDER BY sz.created_at ASC`,
+        [circleId, actor.id]
+      );
+      return res.rows;
+    }
+
+    if (actor?.role === 'CAREGIVER') {
+      const res = await pool.query(
+        `WITH assigned_patients AS (
+           SELECT DISTINCT pa.patient_id
+           FROM patient_assignments pa
+           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+           JOIN care_circles c ON cr.circle_id = c.id
+           WHERE cr.circle_id = $1
+             AND cr.caregiver_id = $2
+             AND pa.is_active = TRUE
+             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+             AND c.terminated_at IS NULL
+         )
+         SELECT sz.*,
+                COALESCE(
+                  json_agg(
+                    json_build_object(
+                      'patient_id', szm.patient_id,
+                      'patient_name', u.name
+                    )
+                  ) FILTER (WHERE szm.patient_id IN (SELECT patient_id FROM assigned_patients)),
+                  '[]'::json
+                ) as monitored_patients
+         FROM safe_zones sz
+         JOIN safe_zone_monitors szm_req ON sz.id = szm_req.safe_zone_id
+           AND szm_req.patient_id IN (SELECT patient_id FROM assigned_patients)
+         LEFT JOIN safe_zone_monitors szm ON sz.id = szm.safe_zone_id
+           AND szm.patient_id IN (SELECT patient_id FROM assigned_patients)
+         LEFT JOIN users u ON szm.patient_id = u.id
+         WHERE sz.circle_id = $1
+         GROUP BY sz.id
+         ORDER BY sz.created_at ASC`,
+        [circleId, actor.id]
+      );
+      return res.rows;
+    }
+
     const res = await pool.query(
       `SELECT sz.*,
               COALESCE(

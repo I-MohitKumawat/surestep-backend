@@ -130,7 +130,35 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
   if (sql.includes('FROM users u LEFT JOIN caregiver_profiles cp ON cp.user_id = u.id WHERE u.id = $1')) {
     const u = store.users.get(params[0]);
     const cp = store.caregiverProfiles.get(params[0]);
-    return { rows: u ? [{ ...u, is_discoverable: cp?.is_discoverable ?? true }] : [] };
+    return {
+      rows: u
+        ? [{
+            ...u,
+            is_discoverable: cp?.is_discoverable ?? true,
+            directory_visible_consent: true,
+            publication_review_status: 'ACTIVE',
+            availability_status: 'AVAILABLE',
+          }]
+        : [],
+    };
+  }
+  if (sql.startsWith('SELECT role, is_active, deleted_at FROM users WHERE id = $1')) {
+    const u = store.users.get(params[0]);
+    return { rows: u ? [{ role: u.role, is_active: u.is_active ?? true, deleted_at: null }] : [] };
+  }
+  if (sql.startsWith('SELECT id, role_in_circle FROM care_circle_members WHERE circle_id = $1 AND user_id = $2')) {
+    const m = store.members.find((x) => x.circle_id === params[0] && x.user_id === params[1]);
+    return { rows: m ? [{ id: m.id, role_in_circle: m.role_in_circle }] : [] };
+  }
+  if (sql.startsWith('SELECT id FROM patient_circle_associations WHERE circle_id = $1 AND patient_id = $2')) {
+    const p = store.pca.find((x) => x.circle_id === params[0] && x.patient_id === params[1]);
+    return { rows: p ? [{ id: p.id }] : [] };
+  }
+  if (sql.includes('SELECT id, status FROM caregiver_relationships WHERE circle_id = $1 AND caregiver_id = $2')) {
+    return { rows: [] };
+  }
+  if (sql.includes('SELECT pa.patient_id FROM patient_assignments pa JOIN caregiver_relationships cr')) {
+    return { rows: [] };
   }
 
   // Family Profiles
@@ -219,12 +247,25 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     const hit = store.pca.find((p) => {
       const c = store.circles.get(p.circle_id);
       if (!c || c.terminated_at || p.patient_id !== pid) return false;
-      return c.owner_id === uid || store.members.some((m) => m.circle_id === c.id && m.user_id === uid);
+      return c.owner_id === uid || store.members.some((m) => m.circle_id === c.id && m.user_id === uid && m.role_in_circle !== 'CAREGIVER');
     });
     if (!hit) return { rows: [] };
     const c = store.circles.get(hit.circle_id);
     const m = store.members.find((x) => x.circle_id === hit.circle_id && x.user_id === uid);
-    return { rows: [{ id: hit.id, circle_id: hit.circle_id, owner_id: c?.owner_id, patient_city: 'Bengaluru', role_in_circle: m?.role_in_circle ?? null, patient_id: pid }] };
+    const hasSearchPerm =
+      c?.owner_id === uid ||
+      Boolean(m && store.permissions.some((p) => p.member_id === m.id && p.permission_name === 'Search/Request Caregivers'));
+    return {
+      rows: [{
+        id: hit.id,
+        circle_id: hit.circle_id,
+        owner_id: c?.owner_id,
+        patient_city: 'Bengaluru',
+        role_in_circle: m?.role_in_circle ?? null,
+        patient_id: pid,
+        has_delegated_perm: hasSearchPerm,
+      }],
+    };
   }
   if (sql.includes('FROM patient_circle_associations pca JOIN users u')) {
     return {

@@ -265,6 +265,36 @@ export const patientCapabilityAuditLogs = pgTable('patient_capability_audit_logs
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const circlePermissionAuditLogs = pgTable('circle_permission_audit_logs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  circleId: uuid('circle_id').references(() => careCircles.id, { onDelete: 'set null' }),
+  memberId: uuid('member_id'),
+  targetUserId: uuid('target_user_id').references(() => users.id, { onDelete: 'set null' }),
+  actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 50 }).notNull(),
+  permissionName: varchar('permission_name', { length: 64 }),
+  patientId: uuid('patient_id').references(() => users.id, { onDelete: 'set null' }),
+  previousState: jsonb('previous_state'),
+  newState: jsonb('new_state'),
+  reason: text('reason'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const patientCapabilityChangeRequests = pgTable('patient_capability_change_requests', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  circleId: uuid('circle_id').notNull().references(() => careCircles.id, { onDelete: 'cascade' }),
+  patientId: uuid('patient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  requestedBy: uuid('requested_by').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  initiatorRole: varchar('initiator_role', { length: 20 }).notNull(),
+  proposedManageOwnRoutines: boolean('proposed_manage_own_routines'),
+  proposedFindCaregivers: boolean('proposed_find_caregivers'),
+  reason: text('reason'),
+  status: varchar('status', { length: 20 }).notNull().default('PENDING'),
+  reviewedBy: uuid('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const caregiverRelationships = pgTable('caregiver_relationships', {
   id: uuid('id').defaultRandom().primaryKey(),
   circleId: uuid('circle_id').notNull().references(() => careCircles.id, { onDelete: 'restrict' }),
@@ -351,6 +381,7 @@ export const routineCompletions = pgTable('routine_completions', {
   completionSource: varchar('completion_source', { length: 30 }).notNull(),
   notes: text('notes'),
   completedAt: timestamp('completed_at', { withTimezone: true }).notNull().defaultNow(),
+  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
 export const routineCompletionEvents = pgTable('routine_completion_events', {
@@ -365,6 +396,7 @@ export const routineCompletionEvents = pgTable('routine_completion_events', {
   reason: text('reason'),
   clientOpId: varchar('client_op_id', { length: 128 }),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
 // ─── Location & Safe Zone Subsystem (TARGET_ARCHITECTURE §3.5) ────────────────

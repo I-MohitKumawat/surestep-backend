@@ -141,9 +141,10 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     const u = store.users.get(params[0]);
     return { rows: u && u.is_active && !u.deleted_at ? [{ ...u }] : [] };
   }
-  if (sql.startsWith('SELECT id, role, is_active FROM users WHERE id = $1') || sql.startsWith('SELECT role FROM users WHERE id = $1') || sql.startsWith('SELECT name FROM users WHERE id = $1') || sql.startsWith('SELECT id, role, is_active, deleted_at, name FROM users WHERE id = $1') || sql.startsWith('SELECT is_discoverable FROM')) {
+  if (sql.startsWith('SELECT id, role, is_active FROM users WHERE id = $1') || sql.startsWith('SELECT role, is_active FROM users WHERE id = $1') || sql.startsWith('SELECT role FROM users WHERE id = $1') || sql.startsWith('SELECT role, is_active, deleted_at FROM users WHERE id = $1') || sql.startsWith('SELECT name FROM users WHERE id = $1') || sql.startsWith('SELECT id, role, is_active, deleted_at, name FROM users WHERE id = $1') || sql.startsWith('SELECT u.id, u.role, u.is_active, u.deleted_at, u.name') || sql.startsWith('SELECT is_discoverable FROM')) {
     const u = store.users.get(params[0]);
-    return { rows: u ? [{ ...u }] : [] };
+    const cp = store.caregiverProfiles.get(params[0]);
+    return { rows: u ? [{ ...u, ...(cp ? { ...cp, directory_visible_consent: true, publication_review_status: 'ACTIVE', availability_status: 'AVAILABLE' } : {}) }] : [] };
   }
   if (sql.startsWith('UPDATE users SET') && sql.includes('WHERE id = $')) {
     const uid = params[params.length - 1];
@@ -411,9 +412,31 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     } else rec.role_in_circle = role;
     return { rows: [] };
   }
-  if (sql.startsWith('SELECT * FROM care_circle_members WHERE circle_id = $1 AND user_id = $2')) {
+  if (sql.startsWith('SELECT id, role_in_circle FROM care_circle_members WHERE circle_id = $1 AND user_id = $2') || sql.startsWith('SELECT * FROM care_circle_members WHERE circle_id = $1 AND user_id = $2')) {
     const m = store.members.find((x) => x.circle_id === params[0] && x.user_id === params[1]);
     return { rows: m ? [{ ...m }] : [] };
+  }
+  if (sql.includes('SELECT id, status FROM caregiver_relationships WHERE circle_id = $1 AND caregiver_id = $2')) {
+    const [cid, cgId] = params;
+    const rel = store.relationships.find((r) => r.circle_id === cid && r.caregiver_id === cgId);
+    return { rows: rel ? [{ id: rel.id, status: rel.status }] : [] };
+  }
+  if (sql.includes('SELECT pa.patient_id FROM patient_assignments pa JOIN caregiver_relationships cr')) {
+    const [cid, cgId] = params;
+    const pids = store.assignments
+      .filter((a) => {
+        const r = store.relationships.find((x) => x.id === a.relationship_id);
+        return a.is_active && r && r.circle_id === cid && r.caregiver_id === cgId && ['ACTIVE', 'NOTICE_PERIOD'].includes(r.status);
+      })
+      .map((a) => ({ patient_id: a.patient_id }));
+    return { rows: pids };
+  }
+  if (sql.includes('SELECT cr.status') && sql.includes('FROM caregiver_relationships cr')) {
+    const [cid, cgId] = params;
+    const rel = store.relationships.find((r) => r.circle_id === cid && r.caregiver_id === cgId && r.status !== 'TERMINATED');
+    if (!rel) return { rows: [] };
+    const assigned = store.assignments.filter((a) => a.relationship_id === rel.id && a.is_active).map((a) => a.patient_id);
+    return { rows: [{ status: rel.status, assigned_patient_ids: assigned }] };
   }
   if (sql.startsWith('DELETE FROM care_circle_members WHERE id = $1')) {
     store.members = store.members.filter((m) => m.id !== params[0]);
@@ -795,11 +818,10 @@ async function run() {
     assert.equal((await req('POST', `/patients/${UUIDS.self3}/routines`, UUIDS.self4, { title: 'Wrong patient', category: 'MEDICATION', schedulePattern: { frequency: 'DAILY', times: ['08:00'] } })).status, 403);
     assert.equal((await req('GET', `/patients/${UUIDS.self1}/routines`, UUIDS.outsider)).status, 403);
 
-    // Self-onboarded patient updates preferences cleanly + persists audit row
-    const capPatch = await req('PATCH', '/users/patient/capabilities', UUIDS.self3, { can_manage_own_routines: true, can_find_caregivers: false });
-    assert.equal(capPatch.status, 200);
-    assert.equal((await req('POST', `/patients/${UUIDS.self3}/routines`, UUIDS.self3, { title: 'Restored', category: 'MEAL', schedulePattern: { frequency: 'DAILY', times: ['12:00'] } })).status, 201);
-    assert.equal((await req('GET', '/discovery/caregivers', UUIDS.self3)).status, 403);
+    // Assisted/in-circle self-escalation on routines/discovery via /users/patient/capabilities is blocked (must use agreed Care Circle workflow),
+    // while location_sharing_enabled remains immediately patient-controlled
+    assert.equal((await req('PATCH', '/users/patient/capabilities', UUIDS.self3, { can_manage_own_routines: true, can_find_caregivers: false })).status, 403);
+    assert.equal((await req('PATCH', '/users/patient/capabilities', UUIDS.self3, { location_sharing_enabled: false })).status, 200);
     assert.ok(store.auditLogs.some((l) => l.patient_id === UUIDS.self3 && l.source === 'PATIENT_SETTINGS_UPDATE'));
     console.log('  ✓ [PASS] 3. Routine sign-off preservation, assisted protection, cross-patient denial & audit log verified');
 

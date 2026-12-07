@@ -230,10 +230,27 @@ export async function getMyFamily(
        AND u.id <> $2
        AND u.is_active = TRUE
        AND u.deleted_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM care_circle_members ccm2
+         WHERE ccm2.circle_id = c.id AND ccm2.user_id = c.owner_id
+       )
      ORDER BY relationship_type, name`,
     [patientId, userId],
   );
-  return result.rows;
+  const byUserId = new Map<string, any>();
+  for (const row of result.rows) {
+    const existing = byUserId.get(row.id);
+    if (!existing) {
+      byUserId.set(row.id, row);
+      continue;
+    }
+    const rowIsOwner = String(row.relationship_type || '').toUpperCase() === 'OWNER';
+    const existingIsOwner = String(existing.relationship_type || '').toUpperCase() === 'OWNER';
+    if (rowIsOwner && !existingIsOwner) {
+      byUserId.set(row.id, row);
+    }
+  }
+  return Array.from(byUserId.values());
 }
 
 /**

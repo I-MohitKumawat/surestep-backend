@@ -157,10 +157,20 @@ export async function getMe(userId: string): Promise<UserMeResult> {
        JOIN users pu ON pu.id = pca.patient_id
        JOIN users ou ON ou.id = c.owner_id
        WHERE (pca.patient_id = $1 OR c.owner_id = $1)
-         AND c.terminated_at IS NULL`,
+         AND c.terminated_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM care_circle_members ccm2
+           WHERE ccm2.circle_id = c.id AND ccm2.user_id = c.owner_id
+         )`,
       [userId],
     );
-    relationships = relResult.rows || [];
+    const seenRels = new Set<string>();
+    relationships = (relResult.rows || []).filter((r: any) => {
+      const key = `${r.patient_user_id}:${r.related_user_id}:${String(r.relationship_type || '').toUpperCase()}`;
+      if (seenRels.has(key)) return false;
+      seenRels.add(key);
+      return true;
+    });
   } catch (err) {
     console.error('[getMe] Error checking canonical relationships:', err);
   }
@@ -240,6 +250,12 @@ export async function updateMe(
     `UPDATE users SET ${fields.join(', ')} WHERE id = $${i} RETURNING *`,
     values,
   );
+  if (data.photo_url !== undefined) {
+    await pool.query(
+      `UPDATE family_profiles SET avatar_url = $1, updated_at = NOW() WHERE user_id = $2`,
+      [data.photo_url, userId],
+    );
+  }
   const updatedUser = result.rows[0] as User;
   return {
     ...updatedUser,
@@ -597,13 +613,18 @@ export async function updatePatientCapabilities(
     const provenance = prof.onboarding_source || 'SELF';
     const requestingRoutineChange = dto.can_manage_own_routines !== undefined;
     const requestingDiscoveryChange = dto.can_find_caregivers !== undefined;
+    const isAssistedOrInCircle =
+      provenance === 'FAMILY' ||
+      prof.care_mode === 'ASSISTED' ||
+      Boolean(prof.has_active_circle);
 
-    // Protect assisted-onboarded vulnerable accounts: they cannot self-escalate routine/discovery CRUD
-    // outside a consented care-circle / representative flow, while location_sharing_enabled remains patient-controlled.
-    if (provenance === 'FAMILY' && (requestingRoutineChange || requestingDiscoveryChange)) {
+    // Protect assisted accounts & patients participating in an active Care Circle:
+    // routine management and caregiver discovery capabilities must go through the agreed
+    // Care Circle capability change workflow, while location_sharing_enabled remains patient-controlled.
+    if (isAssistedOrInCircle && (requestingRoutineChange || requestingDiscoveryChange)) {
       throw new AppError(
         'ASSISTED_CAPABILITY_REQUIRES_CARE_CIRCLE_APPROVAL',
-        'Routine management and caregiver discovery preferences for assisted accounts require Care Circle approval.',
+        'Routine management and caregiver discovery preferences for assisted or Care Circle patients require agreed Care Circle approval.',
         403,
       );
     }
@@ -673,12 +694,38 @@ export async function updatePatientCapabilities(
 
     try {
       const { io } = await import('../../server');
-      io.to(`user:${userId}`).emit('patient:capabilities_updated', {
+      const capPayload = {
+        patientId: userId,
+        patient_id: userId,
+        circleId: activeCircleId,
         careMode,
         canManageOwnRoutines: nextManage,
         canFindCaregivers: nextFind,
         locationSharingEnabled: nextLocationSharing,
-      });
+      };
+      io.to(`user:${userId}`).emit('patient:capabilities_updated', capPayload);
+      io.to(`patient:${userId}`).emit('patient:capabilities_updated', capPayload);
+
+      if (dto.location_sharing_enabled !== undefined) {
+        io.to(`patient:${userId}`).emit('state:change', {
+          patient_id: userId,
+          location_sharing_enabled: nextLocationSharing,
+          location_access_allowed: nextLocationSharing,
+          ...(nextLocationSharing
+            ? {}
+            : {
+                location_state: 'NO_SIGNAL',
+                location_freshness: 'DISABLED',
+                freshness_tier: 'UNAVAILABLE',
+                last_known_lat: null,
+                last_known_lng: null,
+                last_known_zone_id: null,
+                current_zone_name: null,
+                last_ping_at: null,
+              }),
+          computed_at: new Date().toISOString(),
+        });
+      }
     } catch (_) {}
 
     return updated;
@@ -1269,9 +1316,14 @@ export async function upsertFamilyProfile(userId: string, data: any) {
     ],
   );
 
+  const syncedAvatarUrl = data.avatar_url ?? data.photo_url ?? null;
   await pool.query(
-    `UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`,
-    [userId],
+    `UPDATE users
+     SET onboarding_complete = TRUE,
+         photo_url = COALESCE($2, photo_url),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [userId, syncedAvatarUrl],
   );
 
   return result.rows[0];

@@ -183,9 +183,10 @@ export async function sendToCareCircle(
             ns.critical_alert_pref
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
+     JOIN users u_own ON u_own.id = c.owner_id AND u_own.is_active = TRUE AND u_own.deleted_at IS NULL
      LEFT JOIN family_profiles fp ON fp.user_id = c.owner_id
      LEFT JOIN notification_settings ns ON ns.user_id = c.owner_id
-     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND c.owner_id <> $1
+     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND c.owner_id <> $1 AND u_own.role = 'FAMILY'
      UNION
      SELECT ccm.user_id as related_user_id, ccm.role_in_circle,
             fp.notify_on_breach, fp.notify_on_missed_critical, fp.notify_on_sos,
@@ -193,9 +194,14 @@ export async function sendToCareCircle(
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id
      JOIN care_circle_members ccm ON ccm.circle_id = c.id
+     JOIN users u_ccm ON u_ccm.id = ccm.user_id AND u_ccm.is_active = TRUE AND u_ccm.deleted_at IS NULL
      LEFT JOIN family_profiles fp ON fp.user_id = ccm.user_id
      LEFT JOIN notification_settings ns ON ns.user_id = ccm.user_id
-     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND ccm.user_id <> $1
+     WHERE pca.patient_id = $1
+       AND c.terminated_at IS NULL
+       AND ccm.user_id <> $1
+       AND ccm.role_in_circle <> 'CAREGIVER'
+       AND u_ccm.role = 'FAMILY'
      UNION
      SELECT cr.caregiver_id as related_user_id, 'CAREGIVER' as role_in_circle,
             TRUE as notify_on_breach, TRUE as notify_on_missed_critical, TRUE as notify_on_sos,
@@ -203,6 +209,7 @@ export async function sendToCareCircle(
      FROM patient_assignments pa
      JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
      JOIN care_circles c ON cr.circle_id = c.id
+     JOIN users u_cg ON u_cg.id = cr.caregiver_id AND u_cg.is_active = TRUE AND u_cg.deleted_at IS NULL
      WHERE pa.patient_id = $1 AND pa.is_active = TRUE AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD') AND c.terminated_at IS NULL AND cr.caregiver_id <> $1`,
     [patientId],
   );

@@ -53,7 +53,7 @@ async function resolveAuthorizedRooms(userId: string): Promise<ResolvedAccess> {
            c.owner_id = $1
            OR EXISTS (
              SELECT 1 FROM care_circle_members m
-             WHERE m.circle_id = c.id AND m.user_id = $1
+             WHERE m.circle_id = c.id AND m.user_id = $1 AND m.role_in_circle <> 'CAREGIVER'
            )
          )`,
       [userId]
@@ -61,27 +61,59 @@ async function resolveAuthorizedRooms(userId: string): Promise<ResolvedAccess> {
     patientIds = patientRes.rows.map((row: any) => row.patient_id);
   }
 
-  const circleRes = await pool.query(
-    `SELECT c.id
-     FROM care_circles c
-     WHERE c.terminated_at IS NULL
-       AND (
-         c.owner_id = $1
-         OR EXISTS (
-           SELECT 1 FROM care_circle_members m
-           WHERE m.circle_id = c.id AND m.user_id = $1
-         )
-         OR EXISTS (
-           SELECT 1 FROM patient_circle_associations pca
-           WHERE pca.circle_id = c.id AND pca.patient_id = $1
-         )
-       )`,
-    [userId]
-  );
+  let circleIds: string[] = [];
+  if (user.role === 'PATIENT') {
+    const circleRes = await pool.query(
+      `SELECT DISTINCT c.id
+       FROM care_circles c
+       JOIN patient_circle_associations pca ON pca.circle_id = c.id
+       WHERE c.terminated_at IS NULL
+         AND pca.patient_id = $1`,
+      [userId]
+    );
+    circleIds = circleRes.rows.map((row: any) => row.id);
+  } else if (user.role === 'CAREGIVER') {
+    // Caregivers only remain subscribed to circles where they hold an ACTIVE/NOTICE_PERIOD
+    // relationship with at least one active patient assignment (or legacy ownership).
+    const circleRes = await pool.query(
+      `SELECT DISTINCT c.id
+       FROM care_circles c
+       WHERE c.terminated_at IS NULL
+         AND (
+           c.owner_id = $1
+           OR EXISTS (
+             SELECT 1
+             FROM caregiver_relationships cr
+             JOIN patient_assignments pa ON pa.relationship_id = cr.id
+             WHERE cr.circle_id = c.id
+               AND cr.caregiver_id = $1
+               AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+               AND pa.is_active = TRUE
+           )
+         )`,
+      [userId]
+    );
+    circleIds = circleRes.rows.map((row: any) => row.id);
+  } else {
+    const circleRes = await pool.query(
+      `SELECT DISTINCT c.id
+       FROM care_circles c
+       WHERE c.terminated_at IS NULL
+         AND (
+           c.owner_id = $1
+           OR EXISTS (
+             SELECT 1 FROM care_circle_members m
+             WHERE m.circle_id = c.id AND m.user_id = $1 AND m.role_in_circle <> 'CAREGIVER'
+           )
+         )`,
+      [userId]
+    );
+    circleIds = circleRes.rows.map((row: any) => row.id);
+  }
 
   return {
     patientIds,
-    circleIds: circleRes.rows.map((row: any) => row.id),
+    circleIds,
   };
 }
 

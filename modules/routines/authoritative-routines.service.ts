@@ -125,6 +125,26 @@ function normalizeTime(value: unknown): string | null {
 }
 
 /**
+ * Resolves a valid client-provided completion/correction timestamp (used for
+ * offline sync replay) while bounding clock skew and retaining server receipt
+ * time separately.
+ */
+function resolveActionTimestamp(raw?: string | null): Date {
+  const nowMs = Date.now();
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsedMs = Date.parse(raw.trim());
+    if (
+      Number.isFinite(parsedMs) &&
+      parsedMs <= nowMs + 5 * 60 * 1000 &&
+      parsedMs >= nowMs - 7 * 24 * 60 * 60 * 1000
+    ) {
+      return new Date(Math.min(parsedMs, nowMs));
+    }
+  }
+  return new Date(nowMs);
+}
+
+/**
  * Strict validator & normalizer for create/update routine mutations.
  * Rejects malformed or missing times, duplicate times, unsupported frequencies,
  * and empty weekly weekday lists with 400 VALIDATION_ERROR instead of silently
@@ -857,13 +877,17 @@ export class AuthoritativeRoutinesService {
               d.instructions,
               d.notes,
               c.completed_by,
+              cu.name AS completed_by_name,
+              cu.role AS completed_by_role,
               c.completion_source,
               c.notes as completion_notes,
               c.completed_at as signed_off_at,
+              c.server_received_at as completion_server_received_at,
               (SELECT COUNT(*)::int FROM routine_completion_events e WHERE e.occurrence_id = o.id) AS completion_event_count
        FROM routine_occurrences o
        JOIN routine_definitions d ON o.routine_id = d.id
        LEFT JOIN routine_completions c ON o.id = c.occurrence_id
+       LEFT JOIN users cu ON cu.id = c.completed_by
        WHERE o.patient_id = $1
          AND o.scheduled_date = COALESCE(
            $2::date,
@@ -887,12 +911,13 @@ export class AuthoritativeRoutinesService {
     occurrenceId: string,
     actorUser: User,
     notes?: string,
-    options?: { clientOpId?: string },
+    options?: { clientOpId?: string; clientCompletedAt?: string },
   ) {
     const clientOpId =
       typeof options?.clientOpId === 'string' && options.clientOpId.trim()
         ? options.clientOpId.trim().slice(0, 128)
         : null;
+    const completedAtIso = resolveActionTimestamp(options?.clientCompletedAt).toISOString();
 
     const client = await pool.connect();
     try {
@@ -938,11 +963,38 @@ export class AuthoritativeRoutinesService {
         throw new AppError('INVALID_STATE', 'Cannot complete a cancelled routine occurrence', 400);
       }
       if (occ.status === 'OVERDUE') {
-        throw new AppError(
-          'INVALID_STATE',
-          'This occurrence was replaced by the next routine occurrence and is overdue',
-          400,
-        );
+        let allowOfflineRetroactive = false;
+        if (clientOpId && options?.clientCompletedAt) {
+          const graceCheck = await client.query(
+            `SELECT
+               (
+                 ($2::timestamptz AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $3))
+                 < (o.scheduled_date + o.scheduled_time + INTERVAL '60 minutes')
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM routine_occurrences n
+                 WHERE n.routine_id = o.routine_id
+                   AND n.status <> 'CANCELLED'
+                   AND (
+                     n.scheduled_date > o.scheduled_date
+                     OR (n.scheduled_date = o.scheduled_date AND n.scheduled_time > o.scheduled_time)
+                   )
+                   AND (n.scheduled_date + n.scheduled_time) <= ($2::timestamptz AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $3))
+               ) AS completed_before_overdue
+             FROM routine_occurrences o
+             JOIN routine_definitions d ON d.id = o.routine_id
+             WHERE o.id = $1`,
+            [occurrenceId, completedAtIso, APP_TIMEZONE],
+          );
+          allowOfflineRetroactive = Boolean(graceCheck.rows[0]?.completed_before_overdue);
+        }
+        if (!allowOfflineRetroactive) {
+          throw new AppError(
+            'INVALID_STATE',
+            'This occurrence was replaced by the next routine occurrence and is overdue',
+            400,
+          );
+        }
       }
 
       let completionSource: 'PATIENT_SELF' | 'CAREGIVER_ASSISTED' | 'FAMILY';
@@ -956,30 +1008,31 @@ export class AuthoritativeRoutinesService {
 
       const updatedOccRes = await client.query(
         `UPDATE routine_occurrences
-         SET status = 'COMPLETED', completed_at = NOW()
+         SET status = 'COMPLETED', completed_at = $2::timestamptz
          WHERE id = $1
          RETURNING *`,
-        [occurrenceId],
+        [occurrenceId, completedAtIso],
       );
 
       const compRes = await client.query(
         `INSERT INTO routine_completions (
-           occurrence_id, completed_by, completion_source, notes, completed_at
-         ) VALUES ($1, $2, $3, $4, NOW())
+           occurrence_id, completed_by, completion_source, notes, completed_at, server_received_at
+         ) VALUES ($1, $2, $3, $4, $5::timestamptz, NOW())
          ON CONFLICT (occurrence_id)
          DO UPDATE SET completed_by = EXCLUDED.completed_by,
                        completion_source = EXCLUDED.completion_source,
                        notes = EXCLUDED.notes,
-                       completed_at = NOW()
+                       completed_at = EXCLUDED.completed_at,
+                       server_received_at = NOW()
          RETURNING *`,
-        [occurrenceId, actorUser.id, completionSource, notes || null],
+        [occurrenceId, actorUser.id, completionSource, notes || null, completedAtIso],
       );
 
       const eventRes = await client.query(
         `INSERT INTO routine_completion_events (
            occurrence_id, routine_id, patient_id, event_type,
-           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at
-         ) VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8, NOW())
+           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at, server_received_at
+         ) VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8, $9::timestamptz, NOW())
          RETURNING *`,
         [
           occurrenceId,
@@ -990,6 +1043,7 @@ export class AuthoritativeRoutinesService {
           completionSource,
           notes || null,
           clientOpId,
+          completedAtIso,
         ],
       );
 
@@ -1028,7 +1082,7 @@ export class AuthoritativeRoutinesService {
     occurrenceId: string,
     actorUser: User,
     reason?: string,
-    options?: { clientOpId?: string },
+    options?: { clientOpId?: string; clientOccurredAt?: string },
   ) {
     const clientOpId =
       typeof options?.clientOpId === 'string' && options.clientOpId.trim()
@@ -1036,6 +1090,7 @@ export class AuthoritativeRoutinesService {
         : null;
     const cleanReason =
       typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : null;
+    const occurredAtIso = resolveActionTimestamp(options?.clientOccurredAt).toISOString();
 
     const client = await pool.connect();
     try {
@@ -1119,8 +1174,8 @@ export class AuthoritativeRoutinesService {
       const eventRes = await client.query(
         `INSERT INTO routine_completion_events (
            occurrence_id, routine_id, patient_id, event_type,
-           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at
-         ) VALUES ($1, $2, $3, 'UNDONE', $4, $5, NULL, $6, $7, NOW())
+           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at, server_received_at
+         ) VALUES ($1, $2, $3, 'UNDONE', $4, $5, NULL, $6, $7, $8::timestamptz, NOW())
          RETURNING *`,
         [
           occurrenceId,
@@ -1130,6 +1185,7 @@ export class AuthoritativeRoutinesService {
           actorUser.role,
           cleanReason,
           clientOpId,
+          occurredAtIso,
         ],
       );
 
@@ -1306,22 +1362,28 @@ export class AuthoritativeRoutinesService {
        WHERE o.routine_id = d.id
          AND o.status = 'ONGOING'
          ${patientFilter}
-         AND EXISTS (
-           SELECT 1
-           FROM routine_occurrences n
-           WHERE n.routine_id = o.routine_id
-             AND n.status <> 'CANCELLED'
-             AND (
-               n.scheduled_date > o.scheduled_date
-               OR (n.scheduled_date = o.scheduled_date AND n.scheduled_time > o.scheduled_time)
-             )
-             AND (
-               n.scheduled_date < (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
-               OR (
-                 n.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
-                 AND n.scheduled_time <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::time
+         AND (
+           EXISTS (
+             SELECT 1
+             FROM routine_occurrences n
+             WHERE n.routine_id = o.routine_id
+               AND n.status <> 'CANCELLED'
+               AND (
+                 n.scheduled_date > o.scheduled_date
+                 OR (n.scheduled_date = o.scheduled_date AND n.scheduled_time > o.scheduled_time)
                )
-             )
+               AND (
+                 n.scheduled_date < (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+                 OR (
+                   n.scheduled_date = (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::date
+                   AND n.scheduled_time <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))::time
+                 )
+               )
+           )
+           OR (
+             (o.scheduled_date + o.scheduled_time + INTERVAL '60 minutes')
+             <= (NOW() AT TIME ZONE COALESCE(NULLIF(d.schedule_timezone, ''), $1))
+           )
          )`,
       params,
     );

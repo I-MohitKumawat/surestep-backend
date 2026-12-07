@@ -78,8 +78,8 @@ export class CaregiverRelationshipsService {
    * Actor must be Circle Owner or hold 'Manage Caregiver Relationships'.
    * Deactivates all patient assignments.
    */
-  async suspendRelationship(relationshipId: string, actorId: string) {
-    const rel = await this.getRelationshipWithCircle(relationshipId);
+  async suspendRelationship(relationshipId: string, actorId: string, expectedCircleId?: string) {
+    const rel = await this.getRelationshipWithCircle(relationshipId, expectedCircleId);
     await this.assertCanManageCaregivers(rel.circle_id, actorId, rel.owner_id);
 
     if (rel.status !== 'ACTIVE') {
@@ -133,8 +133,8 @@ export class CaregiverRelationshipsService {
    * Actor must be Circle Owner or hold 'Manage Caregiver Relationships'.
    * Re-activates patient assignments.
    */
-  async restoreRelationship(relationshipId: string, actorId: string) {
-    const rel = await this.getRelationshipWithCircle(relationshipId);
+  async restoreRelationship(relationshipId: string, actorId: string, expectedCircleId?: string) {
+    const rel = await this.getRelationshipWithCircle(relationshipId, expectedCircleId);
     await this.assertCanManageCaregivers(rel.circle_id, actorId, rel.owner_id);
 
     if (rel.status !== 'SUSPENDED') {
@@ -153,12 +153,15 @@ export class CaregiverRelationshipsService {
         [relationshipId]
       );
 
-      // Restore assignments
+      // Restore assignments strictly for patients still associated with this Circle
       await client.query(
         `UPDATE patient_assignments
          SET is_active = TRUE
-         WHERE relationship_id = $1`,
-        [relationshipId]
+         WHERE relationship_id = $1
+           AND patient_id IN (
+             SELECT patient_id FROM patient_circle_associations WHERE circle_id = $2
+           )`,
+        [relationshipId, rel.circle_id]
       );
 
       await client.query('COMMIT');
@@ -192,8 +195,13 @@ export class CaregiverRelationshipsService {
    *   - Care access remains preserved during the 7-day notice period.
    *   - If safety exception: immediately TERMINATED and access revoked.
    */
-  async submitNotice(relationshipId: string, caregiverUserId: string, dto: CaregiverNoticeDTO) {
-    const rel = await this.getRelationshipWithCircle(relationshipId);
+  async submitNotice(
+    relationshipId: string,
+    caregiverUserId: string,
+    dto: CaregiverNoticeDTO,
+    expectedCircleId?: string,
+  ) {
+    const rel = await this.getRelationshipWithCircle(relationshipId, expectedCircleId);
 
     if (rel.caregiver_id !== caregiverUserId) {
       throw new AppError('FORBIDDEN', 'Only the caregiver themselves can initiate departure notice', 403);
@@ -268,8 +276,13 @@ export class CaregiverRelationshipsService {
    * Can terminate an ACTIVE, SUSPENDED, or NOTICE_PERIOD relationship.
    * Immediately deactivates patient assignments.
    */
-  async terminateImmediate(relationshipId: string, actorId: string, dto: TerminateCaregiverRelationshipDTO) {
-    const rel = await this.getRelationshipWithCircle(relationshipId);
+  async terminateImmediate(
+    relationshipId: string,
+    actorId: string,
+    dto: TerminateCaregiverRelationshipDTO,
+    expectedCircleId?: string,
+  ) {
+    const rel = await this.getRelationshipWithCircle(relationshipId, expectedCircleId);
     await this.assertCanManageCaregivers(rel.circle_id, actorId, rel.owner_id);
 
     if (rel.status === 'TERMINATED') {
@@ -400,7 +413,7 @@ export class CaregiverRelationshipsService {
   /**
    * Helper: Get relationship and circle owner.
    */
-  async getRelationshipWithCircle(relationshipId: string) {
+  async getRelationshipWithCircle(relationshipId: string, expectedCircleId?: string) {
     const res = await pool.query(
       `SELECT cr.*, c.owner_id, c.terminated_at as circle_terminated_at
        FROM caregiver_relationships cr
@@ -409,31 +422,47 @@ export class CaregiverRelationshipsService {
       [relationshipId]
     );
     const row = res.rows[0];
-    if (!row || row.circle_terminated_at) {
+    if (!row || row.circle_terminated_at || (expectedCircleId && row.circle_id !== expectedCircleId)) {
       throw new AppError('RELATIONSHIP_NOT_FOUND', 'Caregiver relationship not found or circle terminated', 404);
     }
     return row;
   }
 
   /**
-   * Helper: Assert actor is Circle Owner OR holds 'Manage Caregiver Relationships'.
+   * Helper: Assert actor is Circle Owner OR FAMILY member holding 'Manage Caregiver Relationships'.
+   * Caregivers cannot escalate, restore, or manage caregiver relationships.
    */
   private async assertCanManageCaregivers(circleId: string, actorId: string, ownerId: string) {
+    const actorRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [actorId]);
+    const actor = actorRes.rows[0];
+    if (!actor || !actor.is_active || actor.role === 'CAREGIVER' || actor.role === 'PATIENT') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Caregivers and Patients cannot manage caregiver relationships',
+        403
+      );
+    }
+
     if (actorId === ownerId) {
-      return; // Intrinsic Owner authority
+      return; // Intrinsic Owner authority (Family Owner)
     }
 
     const permRes = await pool.query(
       `SELECT p.id FROM circle_permissions p
        JOIN care_circle_members m ON p.member_id = m.id
-       WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = 'Manage Caregiver Relationships'`,
+       JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = $1 AND m.user_id = $2
+         AND p.permission_name = 'Manage Caregiver Relationships'
+         AND p.patient_id IS NULL
+         AND u.role = 'FAMILY'
+         AND m.role_in_circle <> 'CAREGIVER'`,
       [circleId, actorId]
     );
 
     if (permRes.rows.length === 0) {
       throw new AppError(
         'FORBIDDEN',
-        'Only the Circle Owner or a member with "Manage Caregiver Relationships" can perform this action',
+        'Only the Circle Owner or a Family member with "Manage Caregiver Relationships" can perform this action',
         403
       );
     }

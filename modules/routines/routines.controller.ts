@@ -124,6 +124,10 @@ export async function signOffOccurrence(req: Request, res: Response) {
     typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
       ? req.body.clientOpId.trim().slice(0, 128)
       : undefined;
+  const clientCompletedAt =
+    typeof req.body?.clientCompletedAt === 'string' && req.body.clientCompletedAt.trim()
+      ? req.body.clientCompletedAt.trim().slice(0, 64)
+      : undefined;
 
   const result = await authoritativeRoutinesService.signOffOccurrence(
     patientId,
@@ -131,7 +135,7 @@ export async function signOffOccurrence(req: Request, res: Response) {
     occurrenceId,
     req.user!,
     req.body?.notes,
-    { clientOpId },
+    { clientOpId, clientCompletedAt },
   );
   ok(res, result);
 }
@@ -156,6 +160,10 @@ export async function undoOccurrence(req: Request, res: Response) {
     typeof req.body?.clientOpId === 'string' && req.body.clientOpId.trim()
       ? req.body.clientOpId.trim().slice(0, 128)
       : undefined;
+  const clientOccurredAt =
+    typeof req.body?.clientOccurredAt === 'string' && req.body.clientOccurredAt.trim()
+      ? req.body.clientOccurredAt.trim().slice(0, 64)
+      : undefined;
 
   const result = await authoritativeRoutinesService.undoOccurrence(
     patientId,
@@ -163,7 +171,7 @@ export async function undoOccurrence(req: Request, res: Response) {
     occurrenceId,
     req.user!,
     req.body?.reason ?? req.body?.notes,
-    { clientOpId },
+    { clientOpId, clientOccurredAt },
   );
   ok(res, result);
 }

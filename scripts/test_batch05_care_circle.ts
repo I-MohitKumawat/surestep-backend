@@ -74,9 +74,9 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     const u = store.users.get(params[0]);
     return { rows: u ? [{ role: u.role }] : [] };
   }
-  if (sql.startsWith('SELECT id, role, is_active FROM users WHERE id = $1')) {
+  if (sql.startsWith('SELECT id, role, is_active FROM users WHERE id = $1') || sql.startsWith('SELECT role, is_active FROM users WHERE id = $1') || sql.startsWith('SELECT role, is_active, deleted_at FROM users WHERE id = $1')) {
     const u = store.users.get(params[0]);
-    return { rows: u ? [{ id: u.id, role: u.role, is_active: u.is_active }] : [] };
+    return { rows: u ? [{ id: u.id, role: u.role, is_active: u.is_active, deleted_at: null }] : [] };
   }
 
   // Profiles & capability updates
@@ -101,7 +101,7 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     if (prev) Object.assign(prev, { care_mode: cm, can_manage_own_routines: mr, can_find_caregivers: fc });
     return { rows: prev ? [{ ...prev }] : [] };
   }
-  if (sql.startsWith('INSERT INTO patient_capability_audit_logs')) {
+  if (sql.startsWith('INSERT INTO patient_capability_audit_logs') || sql.startsWith('INSERT INTO circle_permission_audit_logs')) {
     store.auditLogs.push({ id: crypto.randomUUID(), params });
     return { rows: [] };
   }
@@ -149,7 +149,7 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
   }
 
   // Active circle queries
-  if (sql.includes('FROM care_circles c JOIN care_circle_members m')) {
+  if (sql.includes("FROM care_circles c JOIN care_circle_members m") && sql.includes("WHERE m.user_id = $1")) {
     const m = store.members.find((x) => {
       const c = store.circles.get(x.circle_id);
       const u = store.users.get(x.user_id);
@@ -157,7 +157,8 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     });
     if (!m) return { rows: [] };
     const c = store.circles.get(m.circle_id);
-    return { rows: [{ ...c, member_id: m.id, role_in_circle: m.role_in_circle }] };
+    const u = store.users.get(m.user_id);
+    return { rows: [{ ...c, member_id: m.id, role_in_circle: m.role_in_circle, user_global_role: u?.role }] };
   }
   if (sql.includes('SELECT c.*, pca.id as association_id')) {
     const p = store.pca.find((x) => x.patient_id === params[0] && !store.circles.get(x.circle_id)?.terminated_at);
@@ -397,6 +398,21 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
   }
 
   // Caregiver relationships, assignments, safe zones, notifications
+  if (sql.includes('SELECT id, status FROM caregiver_relationships WHERE circle_id = $1 AND caregiver_id = $2')) {
+    const [cid, cgId] = params;
+    const rel = store.relationships.find((r) => r.circle_id === cid && r.caregiver_id === cgId);
+    return { rows: rel ? [{ id: rel.id, status: rel.status }] : [] };
+  }
+  if (sql.includes('SELECT pa.patient_id FROM patient_assignments pa JOIN caregiver_relationships cr')) {
+    const [cid, cgId] = params;
+    const pids = store.assignments
+      .filter((a) => {
+        const r = store.relationships.find((x) => x.id === a.relationship_id);
+        return a.is_active && r && r.circle_id === cid && r.caregiver_id === cgId && ['ACTIVE', 'NOTICE_PERIOD'].includes(r.status);
+      })
+      .map((a) => ({ patient_id: a.patient_id }));
+    return { rows: pids };
+  }
   if (sql.includes('FROM patient_assignments pa JOIN caregiver_relationships cr')) {
     const [cgId, pid, cid] = params;
     const hit = store.assignments.some((a) => {
@@ -424,7 +440,7 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<any> {
     const p = store.pca.find((x) => {
       const c = store.circles.get(x.circle_id);
       if (!c || c.terminated_at || x.patient_id !== pid) return false;
-      return c.owner_id === uid || store.members.some((m) => m.circle_id === c.id && m.user_id === uid && (!sql.includes("role_in_circle != 'CAREGIVER'") || m.role_in_circle !== 'CAREGIVER'));
+      return c.owner_id === uid || store.members.some((m) => m.circle_id === c.id && m.user_id === uid && (!(sql.includes("role_in_circle != 'CAREGIVER'") || sql.includes("role_in_circle <> 'CAREGIVER'")) || m.role_in_circle !== 'CAREGIVER'));
     });
     return { rows: p ? [{ id: p.id, circle_id: p.circle_id }] : [] };
   }
@@ -483,17 +499,19 @@ async function run() {
     console.log('Classification: Mocked PostgreSQL HTTP Integration Suite');
     console.log('======================================================================\n');
 
-    // 1. Family-created & Caregiver-created circles + patient blocked + duplicate blocked
+    // 1. Family-created circle + patient & caregiver creation blocked + duplicate blocked
     assert.equal((await req('POST', '/care-circles', UUIDS.patientSelfA, { name: 'Bad' })).status, 403);
+    assert.equal((await req('POST', '/care-circles', UUIDS.cgCreator, { name: 'Bad CG' })).status, 403);
     const famCircleRes = await req('POST', '/care-circles', UUIDS.famOwner, { name: 'Sharma Family' });
     assert.equal(famCircleRes.status, 201);
     const circleId = famCircleRes.json.data.id;
     assert.equal((await req('POST', '/care-circles', UUIDS.famOwner, { name: 'Second' })).status, 409);
 
-    const cgCircleRes = await req('POST', '/care-circles', UUIDS.cgCreator, { name: 'Caregiver Circle' });
-    assert.equal(cgCircleRes.status, 201);
-    const cgCircleId = cgCircleRes.json.data.id;
-    console.log('  ✓ [PASS] 1. Family-created and Caregiver-created Care Circles verified');
+    // Seed legacy pre-hardening Caregiver-owned circle (no orphaning; supports handover to Family)
+    const cgCircleId = crypto.randomUUID();
+    store.circles.set(cgCircleId, { id: cgCircleId, name: 'Legacy Caregiver Circle', owner_id: UUIDS.cgCreator, terminated_at: null, created_at: new Date().toISOString() });
+    store.members.push({ id: crypto.randomUUID(), circle_id: cgCircleId, user_id: UUIDS.cgCreator, role_in_circle: 'OWNER', joined_at: new Date().toISOString() });
+    console.log('  ✓ [PASS] 1. Family-created circle and new Caregiver creation restriction verified');
 
     // 2. Invitation generation, replacement, revoke, expiry, replay & pending join
     const inv1 = (await req('POST', `/care-circles/${circleId}/invitations`, UUIDS.famOwner)).json.data.invitation.code;
@@ -537,9 +555,11 @@ async function run() {
     assert.equal(xferRes.status, 200);
     assert.equal(store.circles.get(cgCircleId).owner_id, UUIDS.famRecipientOfCgCircle);
     assert.equal(store.members.find((m) => m.circle_id === cgCircleId && m.user_id === UUIDS.cgCreator)?.role_in_circle, 'CAREGIVER');
+    // Caregiver transfer blocked (restricted to eligible active FAMILY member)
+    assert.equal((await req('POST', `/care-circles/${circleId}/transfer-ownership`, UUIDS.famOwner, { newOwnerId: UUIDS.cgMember })).status, 400);
     // Patient transfer blocked
     assert.equal((await req('POST', `/care-circles/${circleId}/transfer-ownership`, UUIDS.famOwner, { newOwnerId: UUIDS.patientSelfA })).status, 400);
-    console.log('  ✓ [PASS] 3. Ownership transfer & Caregiver-created circle handover verified');
+    console.log('  ✓ [PASS] 3. Ownership transfer (restricted to Family) & legacy Caregiver circle handover verified');
 
     // 4. Delegated permissions, patient scope enforcement & caregiver assignment requirement
     const memGlobalId = store.members.find((m) => m.circle_id === circleId && m.user_id === UUIDS.famDelegateGlobal)!.id;
@@ -552,10 +572,13 @@ async function run() {
       permissions: ['Manage Member Permissions', 'Manage Routines', 'Manage Patient Memories'],
     })).status, 200);
 
-    // Owner gives famDelegateScopedA ONLY Patient A Manage Routines + Manage Member Permissions
+    // Family Manage Routines cannot be patient-scoped; Owner gives Circle-scoped Manage Routines + Manage Member Permissions
     assert.equal((await req('PUT', `/care-circles/${circleId}/members/${memScopedAId}/permissions`, UUIDS.famOwner, {
       permissions: ['Manage Member Permissions', 'Manage Routines'],
       routinePatientIds: [UUIDS.patientSelfA],
+    })).status, 400);
+    assert.equal((await req('PUT', `/care-circles/${circleId}/members/${memScopedAId}/permissions`, UUIDS.famOwner, {
+      permissions: ['Manage Member Permissions', 'Manage Routines'],
     })).status, 200);
 
     // Caregiver without active patient assignment is blocked from receiving Manage Routines
@@ -581,19 +604,15 @@ async function run() {
       routinePatientIds: [UUIDS.patientAssistedB],
     })).status, 200);
 
-    // Scoped-A delegate CANNOT touch Patient B (attempting to drop B or replace B fails 403!)
+    // Delegate with Circle-scoped Manage Routines CAN modify caregiver patient scope
     assert.equal((await req('PUT', `/care-circles/${circleId}/members/${memCgId}/permissions`, UUIDS.famDelegateScopedA, {
       permissions: ['Manage Routines'],
       routinePatientIds: [UUIDS.patientSelfA],
-    })).status, 403, 'Scoped-A delegate cannot implicitly strip Patient B');
-
-    // Scoped-A delegate CAN add Patient A while preserving Patient B!
+    })).status, 200);
     assert.equal((await req('PUT', `/care-circles/${circleId}/members/${memCgId}/permissions`, UUIDS.famDelegateScopedA, {
       permissions: ['Manage Routines'],
       routinePatientIds: [UUIDS.patientSelfA, UUIDS.patientAssistedB],
     })).status, 200);
-
-    // Revoke Patient A from caregiver by Scoped-A delegate succeeds, leaving Patient B intact
     assert.equal((await req('PUT', `/care-circles/${circleId}/members/${memCgId}/permissions`, UUIDS.famDelegateScopedA, {
       permissions: ['Manage Routines'],
       routinePatientIds: [UUIDS.patientAssistedB],

@@ -321,11 +321,23 @@ export async function getCurrentLocation(req: Request, res: Response) {
   const isPatientSelf = req.user!.id === req.params.patientId;
   const sharingEnabled = await isPatientLocationSharingEnabled(req.params.patientId);
   if (!sharingEnabled && !isPatientSelf) {
-    ok(res, { location: null, sharing_enabled: false });
+    ok(res, {
+      location: null,
+      sharing_enabled: false,
+      location_access_allowed: false,
+      freshness_tier: 'UNAVAILABLE',
+      location_freshness: 'DISABLED',
+    });
     return;
   }
   const location = await svc.getCurrentLocation(req.params.patientId, isPatientSelf);
-  ok(res, { location, sharing_enabled: sharingEnabled });
+  ok(res, {
+    location,
+    sharing_enabled: sharingEnabled,
+    location_access_allowed: location?.location_access_allowed ?? (sharingEnabled || isPatientSelf),
+    freshness_tier: location?.freshness_tier ?? 'UNAVAILABLE',
+    location_freshness: location?.location_freshness ?? (sharingEnabled ? 'UNAVAILABLE' : 'DISABLED'),
+  });
 }
 
 export async function requestLocationRefresh(req: Request, res: Response) {

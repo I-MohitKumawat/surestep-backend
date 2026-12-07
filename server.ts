@@ -10,6 +10,9 @@ import { adminAuth } from './config/firebase';
 import { errorHandler } from './shared/utils/response';
 import { syncUserSocketRooms } from './shared/realtime/socketRooms';
 import { isDevAuthBypassAllowed } from './shared/utils/devAuth';
+import { authenticate } from './shared/middleware/authenticate';
+import { resolvePatientAccessContext } from './shared/middleware/careCircleGuards';
+import { canRequesterViewUserPhoto } from './modules/media/profile-photo.service';
 
 // ─── Route Modules ────────────────────────────────────────────────────────────
 import authRouter          from './modules/auth/auth.router';
@@ -85,42 +88,8 @@ io.use(async (socket, next) => {
  *  - Caregiver: must have an active relationship (or approved NOTICE_PERIOD) AND explicit active patient assignment
  */
 async function isAuthorizedForPatientRoom(pool: any, userId: string, userRole: string, patientId: string): Promise<boolean> {
-  if (userRole === 'PATIENT') {
-    return userId === patientId;
-  }
-
-  if (userRole === 'CAREGIVER') {
-    const cgCheck = await pool.query(
-      `SELECT pa.id
-       FROM patient_assignments pa
-       JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
-       JOIN care_circles c ON cr.circle_id = c.id
-       WHERE cr.caregiver_id = $1
-         AND pa.patient_id = $2
-         AND pa.is_active = TRUE
-         AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
-         AND c.terminated_at IS NULL`,
-      [userId, patientId]
-    );
-    return cgCheck.rows.length > 0;
-  }
-
-  // Family / Circle Member / Circle Owner
-  const circleCheck = await pool.query(
-    `SELECT pca.circle_id
-     FROM patient_circle_associations pca
-     JOIN care_circles c ON pca.circle_id = c.id
-     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-       AND (
-         c.owner_id = $2
-         OR EXISTS (
-           SELECT 1 FROM care_circle_members m
-           WHERE m.circle_id = c.id AND m.user_id = $2
-         )
-       )`,
-    [patientId, userId]
-  );
-  return circleCheck.rows.length > 0;
+  const access = await resolvePatientAccessContext(patientId, { id: userId, role: userRole }, pool);
+  return access.authorized;
 }
 
 io.on('connection', async (socket) => {
@@ -384,14 +353,82 @@ app.use(`${api}/caregiver`,      caregiverMarketplaceRouter);
 app.use(`${api}/marketplace`,    marketplaceRouter);
 app.use(`${api}/care-circles`,        careCirclesRouter);
 app.use(api,                          memoriesRouter);
-app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {
-  dotfiles: 'deny',
-  index: false,
-  setHeaders: (res) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  },
-}));
+app.use('/uploads', authenticate, async (req, res, next) => {
+  try {
+    const rawRelPath = decodeURIComponent(req.path || '').replace(/^\/+/, '');
+    if (!rawRelPath || rawRelPath.includes('..') || rawRelPath.includes('\\')) {
+      return res.status(404).json({ success: false, error: 'Route not found' });
+    }
+    const segments = rawRelPath.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((seg) => seg.startsWith('.'))) {
+      return res.status(404).json({ success: false, error: 'Route not found' });
+    }
+
+    const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+    const resolvedFile = path.resolve(uploadsRoot, ...segments);
+    if (!resolvedFile.startsWith(uploadsRoot + path.sep)) {
+      return res.status(404).json({ success: false, error: 'Route not found' });
+    }
+
+    const fsPromises = await import('fs/promises');
+    let stat;
+    try {
+      stat = await fsPromises.stat(resolvedFile);
+    } catch {
+      return res.status(404).json({ success: false, error: 'Route not found' });
+    }
+    if (!stat.isFile()) {
+      return res.status(404).json({ success: false, error: 'Route not found' });
+    }
+
+    const uploadPathSuffix = `/uploads/${segments.join('/')}`;
+    const { default: pool } = await import('./db/config');
+
+    const userOwnerRes = await pool.query(
+      `SELECT id FROM users WHERE photo_url = $1 OR RIGHT(photo_url, LENGTH($1)) = $1
+       UNION
+       SELECT user_id AS id FROM family_profiles WHERE avatar_url = $1 OR RIGHT(avatar_url, LENGTH($1)) = $1
+       LIMIT 1`,
+      [uploadPathSuffix],
+    );
+    if (userOwnerRes.rows[0]?.id) {
+      const allowed = await canRequesterViewUserPhoto(req.user!.id, userOwnerRes.rows[0].id);
+      if (!allowed) {
+        return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'Not authorized to access this upload' } });
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      return res.sendFile(resolvedFile);
+    }
+
+    const patientMediaRes = await pool.query(
+      `SELECT patient_id FROM memories WHERE media_key = $1 OR RIGHT(media_key, LENGTH($1)) = $1
+       UNION
+       SELECT patient_id FROM patient_media_assets WHERE storage_key = $1 OR RIGHT(storage_key, LENGTH($1)) = $1
+       LIMIT 1`,
+      [uploadPathSuffix],
+    );
+    if (patientMediaRes.rows[0]?.patient_id) {
+      const access = await resolvePatientAccessContext(
+        patientMediaRes.rows[0].patient_id,
+        { id: req.user!.id, role: req.user!.role },
+        pool,
+      );
+      if (!access.authorized) {
+        return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'Not authorized to access this upload' } });
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      return res.sendFile(resolvedFile);
+    }
+
+    return res.status(404).json({ success: false, error: 'Route not found' });
+  } catch (err) {
+    return next(err);
+  }
+});
 
 // ─── 404 Not Found Handler ───────────────────────────────────────────────────
 app.use((_req, res) => {

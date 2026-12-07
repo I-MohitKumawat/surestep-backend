@@ -122,6 +122,53 @@ function mapCareRequestResponse(
 /**
  * 1. Create a Care Request
  */
+async function getPatientDiscoveryCapability(patientId: string): Promise<boolean> {
+  const profRes = await pool.query(
+    'SELECT onboarding_source, can_find_caregivers FROM patient_profiles WHERE user_id = $1',
+    [patientId],
+  );
+  const prof = profRes.rows[0];
+  return prof
+    ? (prof.can_find_caregivers !== undefined && prof.can_find_caregivers !== null
+        ? Boolean(prof.can_find_caregivers)
+        : prof.onboarding_source !== 'FAMILY')
+    : false;
+}
+
+async function hasFamilySearchRequestPermission(
+  familyUserId: string,
+  patientId: string,
+  db: any = pool,
+): Promise<{ inActiveCircle: boolean; hasPermission: boolean }> {
+  const circleRes = await db.query(
+    `SELECT pca.circle_id,
+            c.owner_id,
+            EXISTS (
+              SELECT 1
+              FROM care_circle_members m
+              JOIN circle_permissions p ON p.member_id = m.id
+              WHERE m.circle_id = c.id
+                AND m.user_id = $2
+                AND m.role_in_circle <> 'CAREGIVER'
+                AND p.permission_name = 'Search/Request Caregivers'
+                AND p.patient_id IS NULL
+            ) AS has_delegated_perm
+     FROM patient_circle_associations pca
+     JOIN care_circles c ON pca.circle_id = c.id
+     WHERE pca.patient_id = $1 AND c.terminated_at IS NULL`,
+    [patientId, familyUserId],
+  );
+
+  if (circleRes.rows.length === 0) {
+    return { inActiveCircle: false, hasPermission: false };
+  }
+
+  const hasPermission = circleRes.rows.some(
+    (row: any) => row.owner_id === familyUserId || Boolean(row.has_delegated_perm),
+  );
+  return { inActiveCircle: true, hasPermission };
+}
+
 export async function createCareRequest(
   user: User,
   rawInput: CreateCareRequestInput,
@@ -138,16 +185,7 @@ export async function createCareRequest(
     if (input.patientId !== user.id) {
       throw new AppError('TARGET_PATIENT_UNAUTHORIZED', 'Patients can only request care for themselves', 403);
     }
-    const profRes = await pool.query(
-      'SELECT onboarding_source, can_find_caregivers FROM patient_profiles WHERE user_id = $1',
-      [user.id],
-    );
-    const prof = profRes.rows[0];
-    const canFindCaregivers = prof
-      ? (prof.can_find_caregivers !== undefined && prof.can_find_caregivers !== null
-          ? Boolean(prof.can_find_caregivers)
-          : prof.onboarding_source !== 'FAMILY')
-      : false;
+    const canFindCaregivers = await getPatientDiscoveryCapability(user.id);
     if (!canFindCaregivers) {
       throw new AppError('DISCOVERY_MANAGED_BY_FAMILY', 'Care discovery and requests are managed by your care circle', 403);
     }
@@ -155,44 +193,18 @@ export async function createCareRequest(
 
   // Authorization 3: Family member rule
   if (user.role === 'FAMILY') {
-    // Authoritative check: Care Circle with 'Search/Request Caregivers' permission
-    const circleCheck = await pool.query(
-      `SELECT pca.circle_id, c.owner_id
-       FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL`,
-      [input.patientId],
-    );
-
-    if (circleCheck.rows.length > 0) {
-      let hasPerm = false;
-      for (const row of circleCheck.rows) {
-        if (row.owner_id === user.id) {
-          hasPerm = true;
-          break;
-        }
-        const permRes = await pool.query(
-          `SELECT 1 FROM circle_permissions p
-           JOIN care_circle_members m ON p.member_id = m.id
-           WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = 'Search/Request Caregivers'`,
-          [row.circle_id, user.id],
-        );
-        if (permRes.rows.length > 0) {
-          hasPerm = true;
-          break;
-        }
-      }
-      if (!hasPerm) {
-        throw new AppError(
-          'SEARCH_REQUEST_CAREGIVERS_PERMISSION_REQUIRED',
-          'You require the "Search/Request Caregivers" permission in the patient\'s Care Circle to request care',
-          403,
-        );
-      }
-    } else {
+    const auth = await hasFamilySearchRequestPermission(user.id, input.patientId);
+    if (!auth.inActiveCircle) {
       throw new AppError(
         'TARGET_PATIENT_UNAUTHORIZED',
         'Patient must belong to an active Care Circle to request care',
+        403,
+      );
+    }
+    if (!auth.hasPermission) {
+      throw new AppError(
+        'SEARCH_REQUEST_CAREGIVERS_PERMISSION_REQUIRED',
+        'You require the "Search/Request Caregivers" permission in the patient\'s Care Circle to request care',
         403,
       );
     }
@@ -208,9 +220,11 @@ export async function createCareRequest(
     throw new AppError('NOT_FOUND', 'Target patient not found or inactive', 404);
   }
 
-  // Validate target caregiver exists, is active CAREGIVER, and is discoverable
+  // Validate target caregiver exists, is active CAREGIVER, and has consented to discovery publication
   const cgRes = await pool.query(
-    `SELECT u.id, u.role, u.is_active, u.deleted_at, u.name, cp.is_discoverable
+    `SELECT u.id, u.role, u.is_active, u.deleted_at, u.name,
+            cp.is_discoverable, cp.directory_visible_consent,
+            cp.publication_review_status, cp.availability_status
      FROM users u
      LEFT JOIN caregiver_profiles cp ON cp.user_id = u.id
      WHERE u.id = $1`,
@@ -220,7 +234,12 @@ export async function createCareRequest(
   if (!cg || cg.role !== 'CAREGIVER' || !cg.is_active || cg.deleted_at) {
     throw new AppError('NOT_FOUND', 'Caregiver not found or inactive', 404);
   }
-  if (cg.is_discoverable === false) {
+  if (
+    cg.is_discoverable === false ||
+    cg.directory_visible_consent !== true ||
+    cg.publication_review_status !== 'ACTIVE' ||
+    cg.availability_status === 'PAUSED'
+  ) {
     throw new AppError('CAREGIVER_NOT_DISCOVERABLE', 'Caregiver is not currently accepting care inquiries', 400);
   }
 
@@ -408,37 +427,68 @@ export async function getOutgoingCareRequests(
   let resolvedPatientId: string;
 
   if (user.role === 'PATIENT') {
+    const canFindCaregivers = await getPatientDiscoveryCapability(user.id);
+    if (!canFindCaregivers) {
+      throw new AppError(
+        'DISCOVERY_MANAGED_BY_FAMILY',
+        'Care discovery and requests are managed by your care circle',
+        403,
+      );
+    }
     resolvedPatientId = user.id;
   } else {
     // FAMILY role
     if (targetPatientId) {
-      const circleCheck = await pool.query(
-        `SELECT 1 FROM patient_circle_associations pca
-         JOIN care_circles c ON pca.circle_id = c.id
-         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-           AND (c.owner_id = $2 OR EXISTS (
-             SELECT 1 FROM care_circle_members m WHERE m.circle_id = c.id AND m.user_id = $2
-           ))`,
-        [targetPatientId, user.id],
-      );
-      if (circleCheck.rows.length === 0) {
+      const auth = await hasFamilySearchRequestPermission(user.id, targetPatientId);
+      if (!auth.inActiveCircle) {
         throw new AppError('TARGET_PATIENT_UNAUTHORIZED', 'Unauthorized access to this patient', 403);
+      }
+      if (!auth.hasPermission) {
+        throw new AppError(
+          'SEARCH_REQUEST_CAREGIVERS_PERMISSION_REQUIRED',
+          'You require the "Search/Request Caregivers" permission in the patient\'s Care Circle to view care requests',
+          403,
+        );
       }
       resolvedPatientId = targetPatientId;
     } else {
       const circleFind = await pool.query(
-        `SELECT pca.patient_id FROM patient_circle_associations pca
+        `SELECT pca.patient_id
+         FROM patient_circle_associations pca
          JOIN care_circles c ON pca.circle_id = c.id
          WHERE c.terminated_at IS NULL
-           AND (c.owner_id = $1 OR EXISTS (
-             SELECT 1 FROM care_circle_members m WHERE m.circle_id = c.id AND m.user_id = $1
-           ))
+           AND (
+             c.owner_id = $1
+             OR EXISTS (
+               SELECT 1
+               FROM care_circle_members m
+               JOIN circle_permissions p ON p.member_id = m.id
+               WHERE m.circle_id = c.id
+                 AND m.user_id = $1
+                 AND m.role_in_circle <> 'CAREGIVER'
+                 AND p.permission_name = 'Search/Request Caregivers'
+                 AND p.patient_id IS NULL
+             )
+           )
          LIMIT 1`,
         [user.id],
       );
       if (circleFind.rows[0]) {
         resolvedPatientId = circleFind.rows[0].patient_id;
       } else {
+        const hasAnyCircle = await pool.query(
+          `SELECT 1 FROM care_circle_members m
+           JOIN care_circles c ON m.circle_id = c.id
+           WHERE m.user_id = $1 AND c.terminated_at IS NULL LIMIT 1`,
+          [user.id],
+        );
+        if (hasAnyCircle.rows.length > 0) {
+          throw new AppError(
+            'SEARCH_REQUEST_CAREGIVERS_PERMISSION_REQUIRED',
+            'You require the "Search/Request Caregivers" permission in the patient\'s Care Circle to view care requests',
+            403,
+          );
+        }
         return [];
       }
     }
@@ -527,25 +577,17 @@ export async function getCareRequestById(
   const row = result.rows[0];
   if (!row) throw new AppError('NOT_FOUND', 'Care request not found', 404);
 
-  // Authorization check: User must be party to the request
-  let authorized =
-    row.requester_id === user.id ||
-    row.patient_id === user.id ||
-    row.caregiver_id === user.id;
-
-  if (!authorized && user.role === 'FAMILY') {
-    const circleCheck = await pool.query(
-      `SELECT 1 FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-         AND (c.owner_id = $2 OR EXISTS (
-           SELECT 1 FROM care_circle_members m WHERE m.circle_id = c.id AND m.user_id = $2
-         ))`,
-      [row.patient_id, user.id],
-    );
-    if (circleCheck.rows.length > 0) {
-      authorized = true;
+  // Authorization check: User must hold active capability/permission for this care request
+  let authorized = false;
+  if (user.role === 'CAREGIVER') {
+    authorized = row.caregiver_id === user.id;
+  } else if (user.role === 'PATIENT') {
+    if (row.patient_id === user.id) {
+      authorized = await getPatientDiscoveryCapability(user.id);
     }
+  } else if (user.role === 'FAMILY') {
+    const auth = await hasFamilySearchRequestPermission(user.id, row.patient_id);
+    authorized = auth.inActiveCircle && auth.hasPermission;
   }
 
   if (!authorized) {
@@ -828,20 +870,13 @@ export async function withdrawCareRequest(
     const reqRow = reqRes.rows[0];
     if (!reqRow) throw new AppError('NOT_FOUND', 'Care request not found', 404);
 
-    let authorized = reqRow.requester_id === user.id || reqRow.patient_id === user.id;
-    if (!authorized && user.role === 'FAMILY') {
-      const circleCheck = await client.query(
-        `SELECT 1 FROM patient_circle_associations pca
-         JOIN care_circles c ON pca.circle_id = c.id
-         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL
-           AND (c.owner_id = $2 OR EXISTS (
-             SELECT 1 FROM care_circle_members m WHERE m.circle_id = c.id AND m.user_id = $2
-           ))`,
-        [reqRow.patient_id, user.id],
-      );
-      if (circleCheck.rows.length > 0) {
-        authorized = true;
-      }
+    let authorized = false;
+    if (user.role === 'PATIENT' && reqRow.patient_id === user.id) {
+      const canFind = await getPatientDiscoveryCapability(user.id);
+      authorized = canFind;
+    } else if (user.role === 'FAMILY') {
+      const auth = await hasFamilySearchRequestPermission(user.id, reqRow.patient_id, client);
+      authorized = auth.inActiveCircle && auth.hasPermission;
     }
 
     if (!authorized) {

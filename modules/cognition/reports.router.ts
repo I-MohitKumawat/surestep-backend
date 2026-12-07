@@ -17,8 +17,9 @@ router.get('/family-digest/patient/:patientId',
   asyncHandler(async (req: Request, res: Response) => {
     const { patientId } = req.params;
 
-    const [state, occurrences, lastAlert] = await Promise.all([
+    const [stateRes, sharingRes, occurrences, lastAlert] = await Promise.all([
       pool.query('SELECT * FROM patient_states WHERE patient_id = $1', [patientId]),
+      pool.query('SELECT location_sharing_enabled FROM patient_profiles WHERE user_id = $1 LIMIT 1', [patientId]),
       pool.query(
         `SELECT status, COUNT(*) as count FROM routine_occurrences
          WHERE patient_id = $1 AND scheduled_date = CURRENT_DATE GROUP BY status`,
@@ -38,6 +39,34 @@ router.get('/family-digest/patient/:patientId',
       occurrences.rows.map((r: any) => [r.status.toLowerCase(), parseInt(r.count)]),
     );
 
+    const rawState = stateRes.rows[0] ?? null;
+    const sharingVal = sharingRes.rows[0]?.location_sharing_enabled;
+    const sharingEnabled = sharingVal === undefined || sharingVal === null ? true : Boolean(sharingVal);
+    let safePatientState = rawState;
+    if (rawState) {
+      if (!sharingEnabled) {
+        safePatientState = {
+          ...rawState,
+          location_sharing_enabled: false,
+          location_access_allowed: false,
+          location_state: 'NO_SIGNAL',
+          location_freshness: 'DISABLED',
+          freshness_tier: 'UNAVAILABLE',
+          last_known_lat: null,
+          last_known_lng: null,
+          last_known_zone_id: null,
+          current_zone_name: null,
+          last_ping_at: null,
+        };
+      } else {
+        safePatientState = {
+          ...rawState,
+          location_sharing_enabled: true,
+          location_access_allowed: true,
+        };
+      }
+    }
+
     const rawLastAlert = lastAlert.rows[0] ?? null;
     let safeLastAlert = rawLastAlert;
     if (rawLastAlert) {
@@ -51,7 +80,7 @@ router.get('/family-digest/patient/:patientId',
 
     ok(res, {
       digest: {
-        patient_state: state.rows[0] ?? null,
+        patient_state: safePatientState,
         today_tasks: taskSummary,
         last_alert: safeLastAlert,
         latest_assessment: null,

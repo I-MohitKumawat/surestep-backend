@@ -130,6 +130,33 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
     return { rows: [] };
   }
 
+  // Family member routine definition CRUD guard (Circle Owner or Circle-scoped 'Manage Routines')
+  if (sql.includes("FROM patient_circle_associations pca") && sql.includes("role_in_circle <> 'CAREGIVER'")) {
+    const [patientId, userId] = params;
+    const requiresManageRoutines = sql.includes("'Manage Routines'");
+    const rows = state.patientCircleAssociations
+      .filter((pca) => pca.patient_id === patientId)
+      .flatMap((pca) => {
+        const circle = state.circles.get(pca.circle_id);
+        if (!circle || circle.terminated_at) return [];
+        const mem = state.circleMembers.find(
+          (m) => m.circle_id === circle.id && m.user_id === userId && m.role_in_circle !== 'CAREGIVER',
+        );
+        const hasPerm = Boolean(
+          mem &&
+            state.circlePermissions.some(
+              (p) =>
+                p.member_id === mem.id &&
+                p.permission_name === 'Manage Routines' &&
+                !p.patient_id,
+            ),
+        );
+        const isAuth = circle.owner_id === userId || (requiresManageRoutines ? hasPerm : Boolean(mem));
+        return isAuth ? [{ id: circle.id }] : [];
+      });
+    return { rows };
+  }
+
   // Caregiver 5-condition routine definition CRUD guard (strictly patient-scoped: p.patient_id = $2)
   if (sql.includes("FROM patient_circle_associations pca") && sql.includes("JOIN circle_permissions p")) {
     const [caregiverId, patientId] = params;
@@ -165,24 +192,6 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
     const [patientId] = params;
     const row = state.patientProfiles.get(patientId);
     return { rows: row ? [{ onboarding_source: row.onboarding_source, care_mode: row.onboarding_source === 'FAMILY' ? 'ASSISTED' : 'SELF', can_manage_own_routines: row.onboarding_source !== 'FAMILY' }] : [] };
-  }
-
-  // Family member routine definition CRUD guard
-  if (sql.includes("FROM patient_circle_associations pca") && sql.includes("role_in_circle != 'CAREGIVER'")) {
-    const [patientId, userId] = params;
-    const rows = state.patientCircleAssociations
-      .filter((pca) => pca.patient_id === patientId)
-      .flatMap((pca) => {
-        const circle = state.circles.get(pca.circle_id);
-        if (!circle || circle.terminated_at) return [];
-        const isAuth =
-          circle.owner_id === userId ||
-          state.circleMembers.some(
-            (m) => m.circle_id === circle.id && m.user_id === userId && m.role_in_circle !== 'CAREGIVER',
-          );
-        return isAuth ? [{ id: circle.id }] : [];
-      });
-    return { rows };
   }
 
   // Routine read / sign-off family check
@@ -266,6 +275,10 @@ async function handleQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: 
         .filter((p) => p.member_id === mem.id)
         .map((p) => ({ permission_name: p.permission_name, patient_id: p.patient_id ?? null })),
     };
+  }
+
+  if (sql.startsWith("INSERT INTO circle_permission_audit_logs")) {
+    return { rows: [] };
   }
 
   if (sql.startsWith("INSERT INTO circle_permissions")) {
@@ -623,10 +636,19 @@ async function runTests() {
     assert.equal(r.error.code, 'ASSISTED_PATIENT_ROUTINE_CRUD_FORBIDDEN');
   }
 
-  // 3. Family member in Patient's Care Circle can create/edit/delete Patient routines
+  // 3. Family member requires Circle-scoped 'Manage Routines' (Owner intrinsic), while non-Circle outsiders are denied
   {
-    const r = await runGuard(crudGuard, { id: 'family-delegate', role: 'FAMILY' }, { patientId: 'patient-assisted-a' });
-    assert.equal(r.allowed, true, 'Family Circle member should pass routine CRUD guard');
+    state = createBaselineState();
+    const withoutPerm = await runGuard(crudGuard, { id: 'family-delegate', role: 'FAMILY' }, { patientId: 'patient-assisted-a' });
+    assert.equal(withoutPerm.allowed, false, 'Non-owner Family member without Manage Routines must be denied CRUD');
+    assert.equal(withoutPerm.error.code, 'CARE_PLAN_ADMIN_FORBIDDEN');
+
+    await permissionsService.grantPermission('circle-1', 'family-owner', 'mem-fam', 'Manage Routines', null);
+    const withPerm = await runGuard(crudGuard, { id: 'family-delegate', role: 'FAMILY' }, { patientId: 'patient-assisted-a' });
+    assert.equal(withPerm.allowed, true, 'Family member with Circle-scoped Manage Routines should pass routine CRUD guard');
+
+    const ownerRes = await runGuard(crudGuard, { id: 'family-owner', role: 'FAMILY' }, { patientId: 'patient-assisted-a' });
+    assert.equal(ownerRes.allowed, true, 'Family Circle Owner retains intrinsic routine CRUD authority');
 
     const outsider = await runGuard(crudGuard, { id: 'family-outsider', role: 'FAMILY' }, { patientId: 'patient-assisted-a' });
     assert.equal(outsider.allowed, false);

@@ -5,6 +5,7 @@
  */
 
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { authenticate } from '../../shared/middleware/authenticate';
 import {
   requireCircleMembership,
@@ -15,6 +16,21 @@ import { careCirclesController } from './care-circles.controller';
 import { AppError } from '../../shared/errors/AppError';
 
 const router = Router();
+
+const invitationRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => req.user?.id || 'unauthenticated',
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMITED',
+      message: 'Too many invitation lookup or redemption attempts. Please try again shortly.',
+    },
+  },
+});
 
 // ─── 1. Circle Lifecycle ──────────────────────────────────────────────────────
 router.post(
@@ -39,18 +55,21 @@ router.get(
 router.get(
   '/invitations/:code',
   authenticate,
+  invitationRateLimiter,
   careCirclesController.getInvitation
 );
 
 router.post(
   '/invitations/:code/join',
   authenticate,
+  invitationRateLimiter,
   careCirclesController.submitJoinRequest
 );
 
 router.post(
   '/invitations/redeem',
   authenticate,
+  invitationRateLimiter,
   careCirclesController.redeemInvitation
 );
 
@@ -92,7 +111,6 @@ router.post(
 router.post(
   '/:circleId/leave',
   authenticate,
-  requireCircleMembership('circleId'),
   careCirclesController.leaveCircle
 );
 
@@ -310,6 +328,28 @@ const deprecatedCircleAlertAction = (_req: any, _res: any, next: any) => {
 
 router.all('/:circleId/alerts/:alertId/respond', deprecatedCircleAlertAction);
 router.all('/:circleId/alerts/:alertId/resolve', deprecatedCircleAlertAction);
+
+// ─── 11. Agreed Patient Capability Change Workflow ───────────────────────────
+router.get(
+  '/:circleId/patients/:patientId/capability-requests',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.listCapabilityRequests
+);
+
+router.post(
+  '/:circleId/patients/:patientId/capability-requests',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.createCapabilityRequest
+);
+
+router.post(
+  '/:circleId/patients/:patientId/capability-requests/:requestId/respond',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.respondCapabilityRequest
+);
 
 export default router;
 

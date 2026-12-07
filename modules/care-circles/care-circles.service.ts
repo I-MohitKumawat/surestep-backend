@@ -10,7 +10,11 @@
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { deriveSafetyObservation } from '../../shared/utils/safetyObservation';
-import { syncCircleSocketRooms, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
+import {
+  emitRelationshipAccessChange,
+  syncCircleSocketRooms,
+  syncUserSocketRooms,
+} from '../../shared/realtime/socketRooms';
 
 export class CareCirclesService {
   /**
@@ -36,6 +40,9 @@ export class CareCirclesService {
 
     if (user.role === 'PATIENT') {
       throw new AppError('PATIENT_CANNOT_CREATE_CIRCLE', 'Patients cannot create or own a Care Circle', 403);
+    }
+    if (user.role === 'CAREGIVER') {
+      throw new AppError('CAREGIVER_CANNOT_CREATE_CIRCLE', 'Caregivers cannot create or own a Care Circle', 403);
     }
 
     // 2. Check single active circle invariant
@@ -119,6 +126,9 @@ export class CareCirclesService {
       throw new AppError('CIRCLE_NOT_FOUND', 'Care Circle not found', 404);
     }
 
+    const userRes = await pool.query('SELECT role FROM users WHERE id = $1', [requestingUserId]);
+    const userGlobalRole = userRes.rows[0]?.role;
+
     // Check membership / patient association. A Patient association takes precedence over
     // the generic membership row so Patient accounts are always identified as PATIENT.
     const memberCheck = await pool.query(
@@ -131,16 +141,43 @@ export class CareCirclesService {
       [circleId, requestingUserId]
     );
 
-    if (!memberCheck.rows[0]?.role_in_circle) {
+    const callerRole = memberCheck.rows[0]?.role_in_circle;
+    if (!callerRole) {
       throw new AppError('ACCESS_DENIED', 'You do not belong to this Care Circle', 403);
     }
 
+    if (userGlobalRole === 'CAREGIVER' && circle.owner_id !== requestingUserId) {
+      const activeAssignRes = await pool.query(
+        `SELECT 1
+         FROM caregiver_relationships cr
+         JOIN patient_assignments pa ON pa.relationship_id = cr.id
+         WHERE cr.circle_id = $1
+           AND cr.caregiver_id = $2
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           AND pa.is_active = TRUE
+         LIMIT 1`,
+        [circleId, requestingUserId]
+      );
+      if (activeAssignRes.rows.length === 0) {
+        throw new AppError(
+          'CAREGIVER_ASSIGNMENT_REQUIRED',
+          'Active patient assignment is required to access Care Circle details',
+          403
+        );
+      }
+    }
+
+    const effectiveActorRole =
+      callerRole === 'PATIENT' ? 'PATIENT' : (userGlobalRole || callerRole);
     const members = await this.getCircleMembers(circleId);
-    const patients = await this.getCirclePatients(circleId);
+    const patients = await this.getCirclePatients(circleId, {
+      id: requestingUserId,
+      role: effectiveActorRole,
+    });
 
     return {
       ...circle,
-      callerRole: memberCheck.rows[0].role_in_circle,
+      callerRole,
       members,
       patients,
     };
@@ -154,7 +191,7 @@ export class CareCirclesService {
     // A Patient always resolves through the Patient-association branch even if a
     // generic membership row also exists.
     const memberQuery = await pool.query(
-      `SELECT c.*, m.id as member_id, m.role_in_circle
+      `SELECT c.*, m.id as member_id, m.role_in_circle, u.role as user_global_role
        FROM care_circles c
        JOIN care_circle_members m ON c.id = m.circle_id
        JOIN users u ON u.id = m.user_id
@@ -165,8 +202,27 @@ export class CareCirclesService {
 
     if (memberQuery.rows.length > 0) {
       const circle = memberQuery.rows[0];
+      if (circle.user_global_role === 'CAREGIVER' && circle.owner_id !== userId) {
+        const activeAssignRes = await pool.query(
+          `SELECT 1
+           FROM caregiver_relationships cr
+           JOIN patient_assignments pa ON pa.relationship_id = cr.id
+           WHERE cr.circle_id = $1
+             AND cr.caregiver_id = $2
+             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+             AND pa.is_active = TRUE
+           LIMIT 1`,
+          [circle.id, userId]
+        );
+        if (activeAssignRes.rows.length === 0) {
+          return null;
+        }
+      }
       const members = await this.getCircleMembers(circle.id);
-      const patients = await this.getCirclePatients(circle.id);
+      const patients = await this.getCirclePatients(circle.id, {
+        id: userId,
+        role: circle.user_global_role || circle.role_in_circle,
+      });
       return {
         ...circle,
         callerRole: circle.role_in_circle,
@@ -188,7 +244,7 @@ export class CareCirclesService {
     if (patientQuery.rows.length > 0) {
       const circle = patientQuery.rows[0];
       const members = await this.getCircleMembers(circle.id);
-      const patients = await this.getCirclePatients(circle.id);
+      const patients = await this.getCirclePatients(circle.id, { id: userId, role: 'PATIENT' });
       return {
         ...circle,
         callerRole: 'PATIENT',
@@ -451,6 +507,7 @@ export class CareCirclesService {
                         'id', p.id,
                         'permission_name', p.permission_name,
                         'patient_id', p.patient_id,
+                        'granted_by', p.granted_by,
                         'granted_at', p.granted_at
                       )
                     ) FILTER (WHERE p.id IS NOT NULL),
@@ -487,9 +544,34 @@ export class CareCirclesService {
   }
 
   /**
-   * List Patients associated with a Care Circle.
+   * List Patients associated with a Care Circle, scoped by caller role.
    */
-  async getCirclePatients(circleId: string) {
+  async getCirclePatients(circleId: string, actor?: { id: string; role: string }) {
+    const params: any[] = [circleId];
+    const extraFilters: string[] = [];
+
+    if (actor?.role === 'PATIENT') {
+      params.push(actor.id);
+      extraFilters.push(`pca.patient_id = $${params.length}`);
+    } else if (actor?.role === 'CAREGIVER') {
+      params.push(actor.id);
+      extraFilters.push(
+        `EXISTS (
+           SELECT 1
+           FROM patient_assignments pa
+           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+           JOIN care_circles c_rel ON cr.circle_id = c_rel.id
+           WHERE cr.circle_id = pca.circle_id
+             AND cr.caregiver_id = $${params.length}
+             AND pa.patient_id = pca.patient_id
+             AND pa.is_active = TRUE
+             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+             AND c_rel.terminated_at IS NULL
+         )`
+      );
+    }
+
+    const whereClause = [`pca.circle_id = $1`, ...extraFilters].join(' AND ');
     const res = await pool.query(
       `SELECT u.id, u.id as patient_id, pca.id as association_id, pca.circle_id, pca.associated_at,
               u.name, u.email, u.phone, u.photo_url, u.date_of_birth, u.gender,
@@ -524,9 +606,9 @@ export class CareCirclesService {
          WHERE patient_id = u.id
          ORDER BY recorded_at DESC LIMIT 1
        ) lp ON TRUE
-       WHERE pca.circle_id = $1
+       WHERE ${whereClause}
        ORDER BY pca.associated_at ASC`,
-      [circleId]
+      params
     );
     return res.rows.map((row: any) => {
       const sharingEnabled = row.location_sharing_enabled !== false;
@@ -654,7 +736,28 @@ export class CareCirclesService {
 
       await client.query('COMMIT');
 
-      await syncUserSocketRooms(targetMember.user_id);
+      const wasCaregiver = targetRole === 'CAREGIVER' || targetMember.role_in_circle === 'CAREGIVER';
+      if (targetRole === 'PATIENT') {
+        await Promise.all([
+          syncUserSocketRooms(targetMember.user_id),
+          syncCircleSocketRooms(circleId),
+        ]);
+      } else {
+        await syncUserSocketRooms(targetMember.user_id);
+      }
+
+      if (wasCaregiver) {
+        await emitRelationshipAccessChange(
+          [targetMember.user_id],
+          {
+            type: 'RELATIONSHIP_TERMINATED',
+            circleId,
+            caregiverId: targetMember.user_id,
+            reason: 'MEMBER_REMOVED',
+          },
+          circleId
+        );
+      }
 
       try {
         const { io } = await import('../../server');
@@ -721,7 +824,7 @@ export class CareCirclesService {
         throw new AppError('OWNER_ONLY', 'Only the current Circle Owner can transfer ownership', 403);
       }
 
-      // 2. Fetch and validate recipient user
+      // 2. Fetch and validate recipient user (restricted to eligible active Family members)
       const userRes = await client.query('SELECT id, role, is_active FROM users WHERE id = $1', [newOwnerId]);
       const recipientUser = userRes.rows[0];
       if (!recipientUser || recipientUser.is_active === false) {
@@ -730,8 +833,15 @@ export class CareCirclesService {
       if (recipientUser.role === 'PATIENT') {
         throw new AppError('INVALID_RECIPIENT', 'Care Circle ownership cannot be transferred to a Patient', 400);
       }
+      if (recipientUser.role !== 'FAMILY') {
+        throw new AppError(
+          'INVALID_RECIPIENT',
+          'Care Circle ownership can only be transferred to an eligible active Family member',
+          400
+        );
+      }
 
-      // 3. Verify recipient is an active member in this circle
+      // 3. Verify recipient is an active non-Caregiver member in this circle
       const memberRes = await client.query(
         'SELECT id, role_in_circle FROM care_circle_members WHERE circle_id = $1 AND user_id = $2 FOR UPDATE',
         [circleId, newOwnerId]
@@ -739,6 +849,13 @@ export class CareCirclesService {
       const recipientMember = memberRes.rows[0];
       if (!recipientMember) {
         throw new AppError('MEMBER_NOT_FOUND', 'Recipient must be an active member of this Care Circle', 400);
+      }
+      if (recipientMember.role_in_circle === 'CAREGIVER') {
+        throw new AppError(
+          'INVALID_RECIPIENT',
+          'Care Circle ownership can only be transferred to an eligible active Family member',
+          400
+        );
       }
 
       // 4. Update circle owner
@@ -778,6 +895,20 @@ export class CareCirclesService {
           [circleId, currentOwnerId, previousOwnerRole]
         );
       }
+
+      await client.query(
+        `INSERT INTO circle_permission_audit_logs (
+           circle_id, member_id, target_user_id, actor_id, action, previous_state, new_state, reason
+         ) VALUES ($1, $2, $3, $4, 'OWNERSHIP_TRANSFER', $5::jsonb, $6::jsonb, 'Care Circle ownership transferred')`,
+        [
+          circleId,
+          recipientMember.id,
+          newOwnerId,
+          currentOwnerId,
+          JSON.stringify({ owner_id: currentOwnerId }),
+          JSON.stringify({ owner_id: newOwnerId }),
+        ]
+      );
 
       await client.query('COMMIT');
 
@@ -918,7 +1049,28 @@ export class CareCirclesService {
 
       await client.query('COMMIT');
 
-      await syncUserSocketRooms(userId);
+      const wasCaregiver = userRole === 'CAREGIVER' || member?.role_in_circle === 'CAREGIVER';
+      if (isPatient) {
+        await Promise.all([
+          syncUserSocketRooms(userId),
+          syncCircleSocketRooms(circleId),
+        ]);
+      } else {
+        await syncUserSocketRooms(userId);
+      }
+
+      if (wasCaregiver) {
+        await emitRelationshipAccessChange(
+          [userId],
+          {
+            type: 'RELATIONSHIP_TERMINATED',
+            circleId,
+            caregiverId: userId,
+            reason: 'CAREGIVER_DEPARTED',
+          },
+          circleId
+        );
+      }
 
       try {
         const { io } = await import('../../server');

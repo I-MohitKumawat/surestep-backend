@@ -85,6 +85,7 @@ export async function getCurrentLocation(patientId: string, isPatientSelf = fals
     latitude: !hideCoords && row.lat != null ? Number(row.lat) : null,
     longitude: !hideCoords && row.lng != null ? Number(row.lng) : null,
     accuracy_meters: row.accuracy_m != null ? Number(row.accuracy_m) : null,
+    speed_kmh: !hideCoords && row.speed_kmh != null && Number.isFinite(Number(row.speed_kmh)) ? Number(row.speed_kmh) : null,
     battery_pct: row.battery_pct ?? row.state_battery_pct ?? null,
     network_status: row.network_status ?? row.state_network_status ?? null,
     last_ping_at: hideCoords ? null : (row.recorded_at ?? null),
