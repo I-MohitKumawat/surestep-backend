@@ -38,6 +38,7 @@ import path                from 'path';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
 export const app = express();
+app.set('trust proxy', 1);
 export const httpServer = createServer(app);
 
 // ─── WebSocket Server ─────────────────────────────────────────────────────────
@@ -388,7 +389,7 @@ app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {
   index: false,
   setHeaders: (res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   },
 }));
 

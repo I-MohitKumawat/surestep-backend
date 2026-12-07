@@ -433,7 +433,8 @@ export class CareCirclesService {
   async getCircleMembers(circleId: string) {
     const res = await pool.query(
       `SELECT m.id, m.id as member_id, m.circle_id, m.user_id, m.role_in_circle, m.joined_at,
-              u.name, u.email, u.phone, u.role as user_global_role, u.photo_url,
+              u.name, u.email, u.phone, u.role as user_global_role,
+              COALESCE(NULLIF(u.photo_url, ''), NULLIF(fp.avatar_url, '')) AS photo_url,
               CASE
                 WHEN (m.role_in_circle = 'OWNER' OR c.owner_id = m.user_id) AND u.role <> 'CAREGIVER' THEN
                   json_build_array(
@@ -459,9 +460,10 @@ export class CareCirclesService {
        FROM care_circle_members m
        JOIN care_circles c ON m.circle_id = c.id
        JOIN users u ON m.user_id = u.id
+       LEFT JOIN family_profiles fp ON fp.user_id = u.id
        LEFT JOIN circle_permissions p ON m.id = p.member_id
        WHERE m.circle_id = $1
-       GROUP BY m.id, c.owner_id, u.id
+       GROUP BY m.id, c.owner_id, u.id, fp.user_id
        ORDER BY m.joined_at ASC`,
       [circleId]
     );

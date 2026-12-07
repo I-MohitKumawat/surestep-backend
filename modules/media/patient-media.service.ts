@@ -94,7 +94,7 @@ export function isS3StorageConfigured(): boolean {
   );
 }
 
-function createS3Client(): S3Client {
+export function createS3Client(): S3Client {
   const endpoint = process.env.AWS_S3_ENDPOINT?.trim() || undefined;
   return new S3Client({
     region: process.env.AWS_REGION || 'ap-south-1',
@@ -180,7 +180,7 @@ export function detectValidatedImageMime(
   return detected;
 }
 
-function extensionForMime(mime: AllowedMemoryMediaMime): string {
+export function extensionForMime(mime: AllowedMemoryMediaMime): string {
   switch (mime) {
     case 'image/png':
       return 'png';
@@ -281,7 +281,7 @@ export function detectValidatedMemoryMediaMime(
   return detected;
 }
 
-async function readStreamToBuffer(body: any): Promise<Buffer> {
+export async function readStreamToBuffer(body: any): Promise<Buffer> {
   if (!body) throw new Error('Empty S3 response body');
   if (typeof body.transformToByteArray === 'function') {
     return Buffer.from(await body.transformToByteArray());

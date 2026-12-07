@@ -293,6 +293,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
   if (cleanDob !== undefined) { userUpdates.push(`date_of_birth = $${pIdx++}`); userParams.push(cleanDob); }
   if (cleanGender !== undefined) { userUpdates.push(`gender = $${pIdx++}`); userParams.push(cleanGender); }
   if (data.preferred_language !== undefined) { userUpdates.push(`preferred_language = $${pIdx++}`); userParams.push(data.preferred_language); }
+  if (data.photo_url !== undefined) { userUpdates.push(`photo_url = $${pIdx++}`); userParams.push(normalizeOptionalText(data.photo_url)); }
   if (cleanCity !== undefined) {
     userUpdates.push(`city = $${pIdx++}`);
     userParams.push(cleanCity);

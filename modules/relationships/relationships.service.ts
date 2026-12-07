@@ -120,6 +120,7 @@ export async function getMyCaregivers(patientId: string) {
      JOIN users u ON u.id = cr.caregiver_id
      LEFT JOIN caregiver_profiles c ON c.user_id = cr.caregiver_id
      WHERE pa.patient_id = $1
+       AND u.id <> $1
        AND pa.is_active = TRUE
        AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
        AND cc.terminated_at IS NULL
@@ -197,7 +198,9 @@ export async function getMyFamily(
   }
 
   const result = await pool.query(
-    `SELECT u.id, u.name, u.photo_url, u.phone,
+    `SELECT u.id, u.name,
+            COALESCE(NULLIF(u.photo_url, ''), NULLIF(fp.avatar_url, '')) AS photo_url,
+            u.phone,
             COALESCE(ccm.role_in_circle, 'Circle Member') as relationship_type,
             'CONFIRMED' as status,
             ccm.joined_at as confirmed_at
@@ -205,18 +208,30 @@ export async function getMyFamily(
      JOIN care_circles c ON pca.circle_id = c.id AND c.terminated_at IS NULL
      JOIN care_circle_members ccm ON ccm.circle_id = c.id
      JOIN users u ON u.id = ccm.user_id
+     LEFT JOIN family_profiles fp ON fp.user_id = u.id
      WHERE pca.patient_id = $1
+       AND u.id <> $1
+       AND u.id <> $2
+       AND u.is_active = TRUE
+       AND u.deleted_at IS NULL
      UNION
-     SELECT u.id, u.name, u.photo_url, u.phone,
+     SELECT u.id, u.name,
+            COALESCE(NULLIF(u.photo_url, ''), NULLIF(fp.avatar_url, '')) AS photo_url,
+            u.phone,
             'Owner' as relationship_type,
             'CONFIRMED' as status,
             c.created_at as confirmed_at
      FROM patient_circle_associations pca
      JOIN care_circles c ON pca.circle_id = c.id AND c.terminated_at IS NULL
      JOIN users u ON u.id = c.owner_id
+     LEFT JOIN family_profiles fp ON fp.user_id = u.id
      WHERE pca.patient_id = $1
+       AND u.id <> $1
+       AND u.id <> $2
+       AND u.is_active = TRUE
+       AND u.deleted_at IS NULL
      ORDER BY relationship_type, name`,
-    [patientId],
+    [patientId, userId],
   );
   return result.rows;
 }
