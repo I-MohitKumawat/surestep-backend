@@ -310,6 +310,7 @@ export class AuthoritativeMemoriesService {
       await client.query('COMMIT');
       const hydrated = await this.getMemoryById(patientId, insRes.rows[0].id);
       await this.emitMemoryEvent(patientId, 'memory:created', { memory: hydrated });
+      void this.notifyMemoryCreated(patientId, creatorId, hydrated);
       return hydrated;
     } catch (err) {
       await client.query('ROLLBACK');
@@ -889,6 +890,67 @@ export class AuthoritativeMemoriesService {
       clinical_disclaimer:
         'Voluntary familiarity and engagement activities. Not a clinical assessment or medical diagnostic tool.',
     };
+  }
+
+  private async notifyMemoryCreated(patientId: string, creatorId: string, memory: any) {
+    try {
+      const { createInAppNotification } = await import('../notifications/notification.service');
+      const recRes = await pool.query(
+        `SELECT DISTINCT uid, role FROM (
+           SELECT u.id AS uid, u.role
+           FROM users u
+           WHERE u.id = $1 AND u.is_active = TRUE AND u.deleted_at IS NULL
+           UNION ALL
+           SELECT c.owner_id AS uid, u.role
+           FROM patient_circle_associations pca
+           JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
+           JOIN users u ON u.id = c.owner_id AND u.role = 'FAMILY' AND u.is_active = TRUE AND u.deleted_at IS NULL
+           WHERE pca.patient_id = $1
+           UNION ALL
+           SELECT ccm.user_id AS uid, u.role
+           FROM patient_circle_associations pca
+           JOIN care_circles c ON c.id = pca.circle_id AND c.terminated_at IS NULL
+           JOIN care_circle_members ccm ON ccm.circle_id = c.id AND ccm.role_in_circle <> 'CAREGIVER'
+           JOIN users u ON u.id = ccm.user_id AND u.role = 'FAMILY' AND u.is_active = TRUE AND u.deleted_at IS NULL
+           WHERE pca.patient_id = $1
+           UNION ALL
+           SELECT cr.caregiver_id AS uid, u.role
+           FROM patient_assignments pa
+           JOIN caregiver_relationships cr ON cr.id = pa.relationship_id AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           JOIN care_circles c ON c.id = cr.circle_id AND c.terminated_at IS NULL
+           JOIN users u ON u.id = cr.caregiver_id AND u.is_active = TRUE AND u.deleted_at IS NULL
+           WHERE pa.patient_id = $1 AND pa.is_active = TRUE
+         ) rec
+         WHERE uid <> $2`,
+        [patientId, creatorId],
+      );
+
+      for (const rec of recRes.rows) {
+        await createInAppNotification({
+          userId: rec.uid,
+          recipientRole: rec.role,
+          patientId,
+          notificationType: 'MEMORY_CREATED',
+          priority: 'MEDIUM',
+          actionLink: `/patients/${patientId}/memories`,
+          titleKey: 'notifications.memoryAddedTitle',
+          bodyKey: 'notifications.memoryAddedBody',
+          templateParams: {
+            creatorName: memory?.creator_name || 'Care Circle',
+            memoryTitle: memory?.title || 'Memory',
+          },
+          title: 'New Memory Added',
+          body: `${memory?.creator_name || 'A Care Circle member'} shared a new memory: ${memory?.title || 'Memory'}.`,
+          payload: {
+            memoryId: memory?.id ? String(memory.id) : '',
+            patientId,
+            route_hint: 'memory',
+          },
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[AuthoritativeMemoriesService] notifyMemoryCreated failed:', err);
+    }
   }
 }
 

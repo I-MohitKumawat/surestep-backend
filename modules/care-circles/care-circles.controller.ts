@@ -12,6 +12,7 @@ import { permissionsService } from './permissions.service';
 import { caregiverRelationshipsService } from './caregiver-relationships.service';
 import { patientAssignmentsService } from './patient-assignments.service';
 import { capabilityRequestsService } from './capability-requests.service';
+import { ownerCareAgreementsService } from './owner-care-agreements.service';
 import { CanonicalPermissionName } from './care-circles.types';
 
 export class CareCirclesController {
@@ -29,12 +30,27 @@ export class CareCirclesController {
   async getMyCircle(req: Request, res: Response, next: NextFunction) {
     try {
       const userId = req.user!.id;
-      const circle = await careCirclesService.getUserActiveCircle(userId);
+      const circles = await careCirclesService.listUserCircles(userId);
+      const circle = circles[0] ?? null;
       res.json({
         success: true,
         data: circle,
         circle,
-        circles: circle ? [circle] : [],
+        circles,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async listCircles(req: Request, res: Response, next: NextFunction) {
+    try {
+      const userId = req.user!.id;
+      const circles = await careCirclesService.listUserCircles(userId);
+      res.json({
+        success: true,
+        data: circles,
+        circles,
       });
     } catch (err) {
       next(err);
@@ -78,7 +94,18 @@ export class CareCirclesController {
   async getMembers(req: Request, res: Response, next: NextFunction) {
     try {
       const circleId = req.params.circleId;
-      const members = await careCirclesService.getCircleMembers(circleId);
+      const actorCtx = (req as any).circleActorContext;
+      const members = await careCirclesService.getCircleMembers(
+        circleId,
+        req.user
+          ? {
+              id: req.user.id,
+              role: req.user.role,
+              isOwner: Boolean(actorCtx?.isOwner),
+              assignedPatientIds: actorCtx?.assignedPatientIds,
+            }
+          : undefined,
+      );
       res.json({ success: true, data: members });
     } catch (err) {
       next(err);
@@ -275,7 +302,8 @@ export class CareCirclesController {
   async listCaregivers(req: Request, res: Response, next: NextFunction) {
     try {
       const circleId = req.params.circleId;
-      const caregivers = await caregiverRelationshipsService.listCircleCaregivers(circleId);
+      const actor = req.user ? { id: req.user.id, role: req.user.role } : undefined;
+      const caregivers = await caregiverRelationshipsService.listCircleCaregivers(circleId, actor);
       res.json({ success: true, data: caregivers });
     } catch (err) {
       next(err);
@@ -286,8 +314,8 @@ export class CareCirclesController {
     try {
       const circleId = req.params.circleId;
       const actorId = req.user!.id;
-      const { caregiverId } = req.body;
-      const rel = await caregiverRelationshipsService.establishRelationship(circleId, actorId, caregiverId);
+      const { caregiverId, careRequestId } = req.body;
+      const rel = await caregiverRelationshipsService.establishRelationship(circleId, actorId, caregiverId, careRequestId);
       res.status(201).json({ success: true, data: rel });
     } catch (err) {
       next(err);
@@ -537,6 +565,68 @@ export class CareCirclesController {
         requestId,
         { id: req.user!.id, role: req.user!.role },
         req.body?.decision,
+      );
+      res.json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // ─── 12. Patient-Approved Caregiver Owner Agreements ────────────────────────
+
+  async listOwnerCareAgreements(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId } = req.params;
+      const rows = await ownerCareAgreementsService.listAgreements(circleId, patientId, {
+        id: req.user!.id,
+        role: req.user!.role,
+      });
+      res.json({ success: true, data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async proposeOwnerCareAgreement(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId } = req.params;
+      const created = await ownerCareAgreementsService.proposeAgreement(
+        circleId,
+        patientId,
+        { id: req.user!.id, role: req.user!.role },
+        req.body || {},
+      );
+      res.status(201).json({ success: true, data: created });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async respondOwnerCareAgreement(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId, agreementId } = req.params;
+      const result = await ownerCareAgreementsService.respondAgreement(
+        circleId,
+        patientId,
+        agreementId,
+        { id: req.user!.id, role: req.user!.role },
+        req.body?.decision,
+        req.body?.allowMemoryManagement,
+      );
+      res.json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async revokeOwnerCareAgreement(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { circleId, patientId, agreementId } = req.params;
+      const result = await ownerCareAgreementsService.revokeAgreement(
+        circleId,
+        patientId,
+        agreementId,
+        { id: req.user!.id, role: req.user!.role },
       );
       res.json({ success: true, data: result });
     } catch (err) {

@@ -2,7 +2,7 @@ import pool from '../../db/config';
 import { db, deviceRegistry } from '../../db/drizzle';
 import { eq, desc } from 'drizzle-orm';
 import { AppError } from '../../shared/errors/AppError';
-import { resolvePreferredLanguage } from '../../shared/constants/languages';
+import { resolveAppLocale, resolvePreferredLanguage } from '../../shared/constants/languages';
 import { User } from '../../shared/types';
 
 interface ProvisionInput {
@@ -12,6 +12,7 @@ interface ProvisionInput {
   role?: string;
   phone?: string;
   preferred_language?: string;
+  app_locale?: string;
 }
 
 const VALID_PROVISION_ROLES = new Set(['PATIENT', 'CAREGIVER', 'FAMILY']);
@@ -21,13 +22,15 @@ const VALID_PROVISION_ROLES = new Set(['PATIENT', 'CAREGIVER', 'FAMILY']);
  * Idempotent and transactional — preserves established roles and avoids race corruption.
  */
 export async function provisionUser(input: ProvisionInput): Promise<User> {
-  const { firebaseUid, email, name, role, phone, preferred_language } = input;
+  const { firebaseUid, email, name, role, phone, preferred_language, app_locale } = input;
   const effectiveRole = role && VALID_PROVISION_ROLES.has(role) ? role : 'PATIENT';
   if (role && !VALID_PROVISION_ROLES.has(role)) {
     throw new AppError('VALIDATION_ERROR', 'Unsupported role for account provisioning', 400);
   }
 
   const normalizedLanguage = resolvePreferredLanguage(preferred_language);
+  const normalizedLocale = resolveAppLocale(app_locale ?? preferred_language);
+  const explicitAppLocale = app_locale ? resolveAppLocale(app_locale) : null;
   const client = await pool.connect();
 
   try {
@@ -44,6 +47,7 @@ export async function provisionUser(input: ProvisionInput): Promise<User> {
       return {
         ...existingUser,
         preferred_language: resolvePreferredLanguage(existingUser.preferred_language),
+        app_locale: resolveAppLocale(existingUser.app_locale),
       };
     }
 
@@ -59,10 +63,15 @@ export async function provisionUser(input: ProvisionInput): Promise<User> {
 
         const updateResult = await client.query(
           `UPDATE users 
-           SET firebase_uid = $1, role = $2, name = COALESCE(NULLIF(name, ''), $3), email = COALESCE(email, $4), updated_at = NOW() 
+           SET firebase_uid = $1,
+               role = $2,
+               name = COALESCE(NULLIF(name, ''), $3),
+               email = COALESCE(email, $4),
+               app_locale = COALESCE($6, app_locale),
+               updated_at = NOW() 
            WHERE id = $5 
            RETURNING *`,
-          [firebaseUid, targetRole, name, email ?? null, existingUser.id],
+          [firebaseUid, targetRole, name, email ?? null, existingUser.id, explicitAppLocale],
         );
 
         const user = updateResult.rows[0] as User;
@@ -80,15 +89,16 @@ export async function provisionUser(input: ProvisionInput): Promise<User> {
         return {
           ...user,
           preferred_language: resolvePreferredLanguage(user.preferred_language),
+          app_locale: resolveAppLocale(user.app_locale),
         };
       }
     }
 
     const result = await client.query(
-      `INSERT INTO users (firebase_uid, email, name, role, phone, preferred_language)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO users (firebase_uid, email, name, role, phone, preferred_language, app_locale)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [firebaseUid, email ?? null, name, effectiveRole, phone ?? null, normalizedLanguage],
+      [firebaseUid, email ?? null, name, effectiveRole, phone ?? null, normalizedLanguage, normalizedLocale],
     );
 
     const user = result.rows[0] as User;
@@ -106,6 +116,7 @@ export async function provisionUser(input: ProvisionInput): Promise<User> {
     return {
       ...user,
       preferred_language: resolvePreferredLanguage(user.preferred_language),
+      app_locale: resolveAppLocale(user.app_locale),
     };
   } catch (err) {
     await client.query('ROLLBACK');

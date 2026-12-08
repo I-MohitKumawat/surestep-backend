@@ -511,6 +511,7 @@ export class AuthoritativeRoutinesService {
       updatedBy: string;
       completedBy?: string | null;
       completedAt?: string | null;
+      isLateCompletion?: boolean;
       undoneBy?: string | null;
       undoneAt?: string | null;
     },
@@ -883,6 +884,7 @@ export class AuthoritativeRoutinesService {
               c.notes as completion_notes,
               c.completed_at as signed_off_at,
               c.server_received_at as completion_server_received_at,
+              COALESCE(c.is_late_completion, FALSE) AS is_late_completion,
               (SELECT COUNT(*)::int FROM routine_completion_events e WHERE e.occurrence_id = o.id) AS completion_event_count
        FROM routine_occurrences o
        JOIN routine_definitions d ON o.routine_id = d.id
@@ -962,6 +964,8 @@ export class AuthoritativeRoutinesService {
       if (occ.status === 'CANCELLED') {
         throw new AppError('INVALID_STATE', 'Cannot complete a cancelled routine occurrence', 400);
       }
+
+      let isLateCompletion = false;
       if (occ.status === 'OVERDUE') {
         let allowOfflineRetroactive = false;
         if (clientOpId && options?.clientCompletedAt) {
@@ -989,11 +993,20 @@ export class AuthoritativeRoutinesService {
           allowOfflineRetroactive = Boolean(graceCheck.rows[0]?.completed_before_overdue);
         }
         if (!allowOfflineRetroactive) {
-          throw new AppError(
-            'INVALID_STATE',
-            'This occurrence was replaced by the next routine occurrence and is overdue',
-            400,
+          const defRes = await client.query(
+            `SELECT category FROM routine_definitions WHERE id = $1`,
+            [occ.routine_id],
           );
+          const routineCategory = defRes.rows[0]?.category;
+          if (routineCategory && routineCategory !== 'MEDICATION') {
+            isLateCompletion = true;
+          } else {
+            throw new AppError(
+              'INVALID_STATE',
+              'This overdue medication routine cannot be signed off late without care guidance',
+              400,
+            );
+          }
         }
       }
 
@@ -1016,23 +1029,24 @@ export class AuthoritativeRoutinesService {
 
       const compRes = await client.query(
         `INSERT INTO routine_completions (
-           occurrence_id, completed_by, completion_source, notes, completed_at, server_received_at
-         ) VALUES ($1, $2, $3, $4, $5::timestamptz, NOW())
+           occurrence_id, completed_by, completion_source, notes, completed_at, server_received_at, is_late_completion
+         ) VALUES ($1, $2, $3, $4, $5::timestamptz, NOW(), $6)
          ON CONFLICT (occurrence_id)
          DO UPDATE SET completed_by = EXCLUDED.completed_by,
                        completion_source = EXCLUDED.completion_source,
                        notes = EXCLUDED.notes,
                        completed_at = EXCLUDED.completed_at,
-                       server_received_at = NOW()
+                       server_received_at = NOW(),
+                       is_late_completion = EXCLUDED.is_late_completion
          RETURNING *`,
-        [occurrenceId, actorUser.id, completionSource, notes || null, completedAtIso],
+        [occurrenceId, actorUser.id, completionSource, notes || null, completedAtIso, isLateCompletion],
       );
 
       const eventRes = await client.query(
         `INSERT INTO routine_completion_events (
            occurrence_id, routine_id, patient_id, event_type,
-           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at, server_received_at
-         ) VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8, $9::timestamptz, NOW())
+           actor_id, actor_role, completion_source, reason, client_op_id, occurred_at, server_received_at, is_late_completion
+         ) VALUES ($1, $2, $3, 'COMPLETED', $4, $5, $6, $7, $8, $9::timestamptz, NOW(), $10)
          RETURNING *`,
         [
           occurrenceId,
@@ -1044,6 +1058,7 @@ export class AuthoritativeRoutinesService {
           notes || null,
           clientOpId,
           completedAtIso,
+          isLateCompletion,
         ],
       );
 
@@ -1057,6 +1072,7 @@ export class AuthoritativeRoutinesService {
         updatedBy: actorUser.id,
         completedBy: actorUser.id,
         completedAt: compRes.rows[0].completed_at,
+        isLateCompletion,
       });
 
       return {

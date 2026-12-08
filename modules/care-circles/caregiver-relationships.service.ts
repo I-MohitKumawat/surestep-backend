@@ -9,16 +9,27 @@
 
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { isValidUuid } from '../../shared/middleware/validateUuid';
 import { emitRelationshipAccessChange, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 import { CaregiverNoticeDTO, TerminateCaregiverRelationshipDTO } from './care-circles.types';
 
 export class CaregiverRelationshipsService {
   /**
    * Establish a formal Caregiver Relationship.
-   * Actor must be Circle Owner or hold 'Manage Caregiver Relationships'.
-   * Caregiver must already be a member of the Care Circle (role_in_circle = 'CAREGIVER').
+   * Actor must be Circle Owner (Family or Caregiver Owner) or Family delegate holding 'Manage Caregiver Relationships'.
+   * Caregiver must already be a member of the Care Circle, OR be onboarding via an ACCEPTED CareRequest for a Patient in this Circle.
+   * Self-relationship establishment by a Caregiver Owner requires explicit Patient agreement.
    */
-  async establishRelationship(circleId: string, actorId: string, caregiverId: string) {
+  async establishRelationship(
+    circleId: string,
+    actorId: string,
+    caregiverId: string,
+    careRequestId?: string,
+  ) {
+    if (!isValidUuid(circleId) || !isValidUuid(caregiverId) || (careRequestId !== undefined && !isValidUuid(careRequestId))) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid UUID format', 422);
+    }
+
     // 1. Verify Circle is active
     const circleRes = await pool.query('SELECT owner_id, terminated_at FROM care_circles WHERE id = $1', [circleId]);
     const circle = circleRes.rows[0];
@@ -29,22 +40,77 @@ export class CaregiverRelationshipsService {
     // 2. Verify actor has 'Manage Caregiver Relationships' authority
     await this.assertCanManageCaregivers(circleId, actorId, circle.owner_id);
 
-    // 3. Verify caregiver is a member of the Circle
+    // 3. Verify caregiver user role is active CAREGIVER
+    const userRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [caregiverId]);
+    const user = userRes.rows[0];
+    if (!user || user.role !== 'CAREGIVER' || !user.is_active) {
+      throw new AppError('INVALID_CAREGIVER', 'Target user is not an active Professional Caregiver', 400);
+    }
+
+    // 4. Verify caregiver is a member of the Circle OR accepted a Care Request for a patient in this Circle
     const memberRes = await pool.query(
       `SELECT id, role_in_circle FROM care_circle_members
        WHERE circle_id = $1 AND user_id = $2`,
       [circleId, caregiverId]
     );
-    const member = memberRes.rows[0];
+    let member = memberRes.rows[0];
+
+    if (!member && careRequestId) {
+      const crRes = await pool.query(
+        `SELECT cr.id, cr.patient_id
+         FROM care_requests cr
+         JOIN patient_circle_associations pca ON pca.patient_id = cr.patient_id AND pca.circle_id = $2
+         WHERE cr.id = $1 AND cr.caregiver_id = $3 AND cr.status = 'ACCEPTED'`,
+        [careRequestId, circleId, caregiverId],
+      );
+      if (!crRes.rows[0]) {
+        throw new AppError(
+          'CARE_REQUEST_NOT_ELIGIBLE',
+          'Accepted care request for a patient in this Care Circle is required',
+          400,
+        );
+      }
+      const insertedMember = await pool.query(
+        `INSERT INTO care_circle_members (circle_id, user_id, role_in_circle)
+         VALUES ($1, $2, 'CAREGIVER')
+         ON CONFLICT (circle_id, user_id) DO UPDATE SET role_in_circle = care_circle_members.role_in_circle
+         RETURNING id, role_in_circle`,
+        [circleId, caregiverId],
+      );
+      member = insertedMember.rows[0];
+    }
+
     if (!member) {
       throw new AppError('CAREGIVER_NOT_CIRCLE_MEMBER', 'Caregiver must join the Care Circle before establishing a relationship', 400);
     }
 
-    // 4. Verify caregiver user role is CAREGIVER
-    const userRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [caregiverId]);
-    const user = userRes.rows[0];
-    if (!user || user.role !== 'CAREGIVER' || !user.is_active) {
-      throw new AppError('INVALID_CAREGIVER', 'Target user is not an active Professional Caregiver', 400);
+    // 5. Prevent unrestricted self-relationship creation by Caregiver Owner without Patient consent
+    if (actorId === caregiverId) {
+      const patientConsentRes = await pool.query(
+        `SELECT 1
+         FROM patient_owner_care_agreements poca
+         JOIN patient_circle_associations pca
+           ON pca.circle_id = poca.circle_id AND pca.patient_id = poca.patient_id
+         WHERE poca.circle_id = $1
+           AND poca.caregiver_owner_id = $2
+           AND poca.status = 'ACCEPTED'
+         UNION ALL
+         SELECT 1
+         FROM care_requests cr
+         JOIN patient_circle_associations pca ON pca.patient_id = cr.patient_id
+         WHERE pca.circle_id = $1
+           AND cr.caregiver_id = $2
+           AND cr.status = 'ACCEPTED'
+         LIMIT 1`,
+        [circleId, caregiverId],
+      );
+      if (patientConsentRes.rows.length === 0) {
+        throw new AppError(
+          'SELF_ASSIGNMENT_REQUIRES_PATIENT_AGREEMENT',
+          'Explicit Patient agreement is required before establishing your own Caregiver relationship',
+          403,
+        );
+      }
     }
 
     // 5. Check if an active/notice/suspended relationship already exists
@@ -70,6 +136,20 @@ export class CaregiverRelationshipsService {
     );
 
     await syncUserSocketRooms(caregiverId);
+    try {
+      const { createInAppNotification } = await import('../notifications/notification.service');
+      await createInAppNotification({
+        userId: caregiverId,
+        notificationType: 'RELATIONSHIP_ESTABLISHED',
+        priority: 'MEDIUM',
+        titleKey: 'notifications.relationshipActiveTitle',
+        bodyKey: 'notifications.relationshipActiveBody',
+        templateParams: {},
+        title: 'Caregiver Relationship Active',
+        body: 'Your Care Circle caregiver relationship is now active.',
+        payload: { circleId, relationshipId: insertRes.rows[0].id, route_hint: 'care_circle' },
+      });
+    } catch (_) {}
     return insertRes.rows[0];
   }
 
@@ -119,6 +199,20 @@ export class CaregiverRelationshipsService {
         },
         rel.circle_id,
       );
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        await createInAppNotification({
+          userId: rel.caregiver_id,
+          notificationType: 'RELATIONSHIP_SUSPENDED',
+          priority: 'MEDIUM',
+          titleKey: 'notifications.relationshipUpdatedTitle',
+          bodyKey: 'notifications.relationshipUpdatedBody',
+          templateParams: {},
+          title: 'Care Relationship Updated',
+          body: 'A Care Circle relationship status changed. Open SureStep to view your active circles.',
+          payload: { circleId: rel.circle_id, relationshipId, route_hint: 'care_circle' },
+        });
+      } catch (_) {}
       return updateRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -177,6 +271,20 @@ export class CaregiverRelationshipsService {
         },
         rel.circle_id,
       );
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        await createInAppNotification({
+          userId: rel.caregiver_id,
+          notificationType: 'RELATIONSHIP_RESTORED',
+          priority: 'MEDIUM',
+          titleKey: 'notifications.relationshipRestoredTitle',
+          bodyKey: 'notifications.relationshipRestoredBody',
+          templateParams: {},
+          title: 'Care Relationship Restored',
+          body: 'Your Care Circle relationship has been restored to active status.',
+          payload: { circleId: rel.circle_id, relationshipId, route_hint: 'care_circle' },
+        });
+      } catch (_) {}
       return updateRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -320,6 +428,21 @@ export class CaregiverRelationshipsService {
         },
         rel.circle_id,
       );
+      // Generic notification only — never disclose restricted patient details after termination.
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        await createInAppNotification({
+          userId: rel.caregiver_id,
+          notificationType: 'RELATIONSHIP_TERMINATED',
+          priority: 'MEDIUM',
+          titleKey: 'notifications.relationshipEndedTitle',
+          bodyKey: 'notifications.relationshipEndedBody',
+          templateParams: {},
+          title: 'Care Relationship Ended',
+          body: 'A Care Circle relationship has ended. Open SureStep to view your active circles.',
+          payload: { circleId: rel.circle_id, relationshipId, route_hint: 'care_circle' },
+        });
+      } catch (_) {}
       return termRes.rows[0];
     } catch (err) {
       await client.query('ROLLBACK');
@@ -370,6 +493,22 @@ export class CaregiverRelationshipsService {
           expiredIds,
         },
       );
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        for (const caregiverId of expiredCaregiverIds) {
+          await createInAppNotification({
+            userId: caregiverId,
+            notificationType: 'RELATIONSHIP_TERMINATED',
+            priority: 'MEDIUM',
+            titleKey: 'notifications.relationshipNoticeCompleteTitle',
+            bodyKey: 'notifications.relationshipNoticeCompleteBody',
+            templateParams: {},
+            title: 'Care Relationship Notice Complete',
+            body: 'Your notice period in a Care Circle has ended.',
+            payload: { route_hint: 'care_circle' },
+          }).catch(() => {});
+        }
+      } catch (_) {}
 
       return { transitionedCount: expiredIds.length, expiredIds };
     } catch (err) {
@@ -382,8 +521,19 @@ export class CaregiverRelationshipsService {
 
   /**
    * List Caregiver Relationships in a Care Circle with their assignments.
+   * Non-owner Caregivers only see their own relationship record (never other Caregivers or unassigned Patients).
    */
-  async listCircleCaregivers(circleId: string) {
+  async listCircleCaregivers(circleId: string, actor?: { id: string; role: string }) {
+    const circleRes = await pool.query('SELECT owner_id FROM care_circles WHERE id = $1', [circleId]);
+    const isOwner = Boolean(actor?.id && circleRes.rows[0]?.owner_id === actor.id);
+
+    const params: any[] = [circleId];
+    let filterSql = '';
+    if (actor?.role === 'CAREGIVER' && !isOwner) {
+      params.push(actor.id);
+      filterSql = ` AND cr.caregiver_id = $${params.length}`;
+    }
+
     const res = await pool.query(
       `SELECT cr.*, u.name as caregiver_name, u.email as caregiver_email, u.phone as caregiver_phone, u.photo_url,
               COALESCE(
@@ -402,10 +552,10 @@ export class CaregiverRelationshipsService {
        JOIN users u ON cr.caregiver_id = u.id
        LEFT JOIN patient_assignments pa ON cr.id = pa.relationship_id
        LEFT JOIN users pu ON pa.patient_id = pu.id
-       WHERE cr.circle_id = $1
+       WHERE cr.circle_id = $1${filterSql}
        GROUP BY cr.id, u.id
        ORDER BY cr.created_at ASC`,
-      [circleId]
+      params
     );
     return res.rows;
   }
@@ -429,22 +579,30 @@ export class CaregiverRelationshipsService {
   }
 
   /**
-   * Helper: Assert actor is Circle Owner OR FAMILY member holding 'Manage Caregiver Relationships'.
-   * Caregivers cannot escalate, restore, or manage caregiver relationships.
+   * Helper: Assert actor is Circle Owner (Family or Caregiver Owner) OR FAMILY member holding 'Manage Caregiver Relationships'.
+   * Non-owner Caregivers and Patients cannot manage caregiver relationships.
    */
   private async assertCanManageCaregivers(circleId: string, actorId: string, ownerId: string) {
     const actorRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [actorId]);
     const actor = actorRes.rows[0];
-    if (!actor || !actor.is_active || actor.role === 'CAREGIVER' || actor.role === 'PATIENT') {
+    if (!actor || !actor.is_active || actor.role === 'PATIENT') {
       throw new AppError(
         'FORBIDDEN',
-        'Caregivers and Patients cannot manage caregiver relationships',
+        'Patients cannot manage caregiver relationships',
         403
       );
     }
 
     if (actorId === ownerId) {
-      return; // Intrinsic Owner authority (Family Owner)
+      return; // Intrinsic Owner authority (Family or Caregiver Owner)
+    }
+
+    if (actor.role === 'CAREGIVER') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Non-owner Caregivers cannot manage caregiver relationships',
+        403
+      );
     }
 
     const permRes = await pool.query(

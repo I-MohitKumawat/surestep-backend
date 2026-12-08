@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { ok } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
-import { PreferredLanguageSchema } from '../../shared/constants/languages';
+import { PreferredLanguageSchema, resolveAppLocale } from '../../shared/constants/languages';
 import {
   AVAILABILITY_STATUSES,
   TRANSPORTATION_MODES,
@@ -14,6 +14,7 @@ import { z } from 'zod';
 const UpdateMeSchema = z.object({
   name: z.string().min(1).max(100).optional(),
   preferred_language: PreferredLanguageSchema.optional(),
+  app_locale: PreferredLanguageSchema.optional(),
   city: z.string().max(100).optional(),
   date_of_birth: z.string().optional(),
   gender: z.string().max(20).optional(),
@@ -43,18 +44,21 @@ export async function updateMe(req: Request, res: Response) {
   const {
     suppressEarlyRoutineConfirmation,
     suppress_early_routine_confirmation,
+    app_locale,
     ...rest
   } = parsed.data;
   const suppressEarly =
     suppress_early_routine_confirmation ?? suppressEarlyRoutineConfirmation;
   const user = await svc.updateMe(req.user!.id, {
     ...rest,
+    ...(app_locale !== undefined ? { app_locale: resolveAppLocale(app_locale) } : {}),
     ...(suppressEarly !== undefined ? { suppress_early_routine_confirmation: suppressEarly } : {}),
   });
   ok(res, {
     user,
     preferences: {
       suppressEarlyRoutineConfirmation: Boolean(user.suppress_early_routine_confirmation),
+      appLocale: user.app_locale ?? 'en',
     },
   });
 }
@@ -98,6 +102,9 @@ export const UpsertPatientProfileSchema = z
     date_of_birth: z.string().nullable().optional(),
     gender: z.string().max(20).nullable().optional(),
     preferred_language: PreferredLanguageSchema.optional(),
+    app_locale: PreferredLanguageSchema.optional(),
+    additional_languages: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+    additionalLanguages: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
     city: z.string().max(100).nullable().optional(),
     location: z.string().max(100).nullable().optional(),
     emergency_contact_name: z.string().max(100).nullable().optional(),
@@ -243,6 +250,7 @@ const UpsertCaregiverProfileSchema = z
     qualifications: z.array(z.any()).max(20).optional(),
     languages_spoken: z.array(z.string()).max(15).optional(),
     languagesSpoken: z.array(z.string()).max(15).optional(),
+    app_locale: PreferredLanguageSchema.optional(),
     availability_types: z.array(z.string()).max(20).optional(),
     availabilityTypes: z.array(z.string()).max(20).optional(),
     service_city: z.string().trim().max(100).nullable().optional(),
@@ -382,6 +390,7 @@ const UpsertFamilyProfileSchema = z
     notify_on_daily_digest: z.boolean().optional(),
     digest_frequency: z.string().trim().max(20).optional(),
     whatsapp_number: z.string().trim().max(20).nullable().optional(),
+    app_locale: PreferredLanguageSchema.optional(),
   })
   .passthrough();
 

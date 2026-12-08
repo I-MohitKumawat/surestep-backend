@@ -8,6 +8,8 @@ const router = Router();
 router.use(authenticate);
 
 // Location pings & observations
+router.get('/member/consent', requireRoles('CAREGIVER', 'FAMILY'), asyncHandler(ctrl.getMemberConsent));
+router.patch('/member/consent', requireRoles('CAREGIVER', 'FAMILY'), asyncHandler(ctrl.updateMemberConsent));
 router.post('/ping',   requireRoles('PATIENT', 'CAREGIVER', 'FAMILY'), asyncHandler(ctrl.ping));
 router.post('/pings/sync', requireRoles('PATIENT', 'CAREGIVER', 'FAMILY'), asyncHandler(ctrl.batchSync));
 

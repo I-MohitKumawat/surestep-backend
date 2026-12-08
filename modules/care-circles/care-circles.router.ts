@@ -12,6 +12,7 @@ import {
   requireCircleOwner,
   requireCirclePermission,
 } from '../../shared/middleware/careCircleGuards';
+import { validateUuidParams } from '../../shared/middleware/validateUuid';
 import { careCirclesController } from './care-circles.controller';
 import { AppError } from '../../shared/errors/AppError';
 
@@ -42,13 +43,19 @@ router.post(
 router.get(
   '/',
   authenticate,
-  careCirclesController.getMyCircle
+  careCirclesController.listCircles
 );
 
 router.get(
   '/my',
   authenticate,
   careCirclesController.getMyCircle
+);
+
+router.get(
+  '/list',
+  authenticate,
+  careCirclesController.listCircles
 );
 
 // ─── 2. Invitations Lookups & Submissions (before :circleId parameterized routes) ──
@@ -78,6 +85,15 @@ router.get(
   authenticate,
   careCirclesController.getMyPendingJoinRequests
 );
+
+// Validate UUID format on all parameterized UUID segments before hitting guards/Postgres
+router.param('circleId', validateUuidParams('circleId'));
+router.param('memberId', validateUuidParams('memberId'));
+router.param('requestId', validateUuidParams('requestId'));
+router.param('relationshipId', validateUuidParams('relationshipId'));
+router.param('patientId', validateUuidParams('patientId'));
+router.param('zoneId', validateUuidParams('zoneId'));
+router.param('agreementId', validateUuidParams('agreementId'));
 
 // ─── 3. Specific Circle Operations ────────────────────────────────────────────
 router.get(
@@ -349,6 +365,35 @@ router.post(
   authenticate,
   requireCircleMembership('circleId'),
   careCirclesController.respondCapabilityRequest
+);
+
+// ─── 12. Patient-Approved Caregiver Owner Care Agreements ─────────────────────
+router.get(
+  '/:circleId/patients/:patientId/owner-care-agreements',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.listOwnerCareAgreements
+);
+
+router.post(
+  '/:circleId/patients/:patientId/owner-care-agreements',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.proposeOwnerCareAgreement
+);
+
+router.post(
+  '/:circleId/patients/:patientId/owner-care-agreements/:agreementId/respond',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.respondOwnerCareAgreement
+);
+
+router.post(
+  '/:circleId/patients/:patientId/owner-care-agreements/:agreementId/revoke',
+  authenticate,
+  requireCircleMembership('circleId'),
+  careCirclesController.revokeOwnerCareAgreement
 );
 
 export default router;

@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { formatBackendTemplate, type TemplateParams } from '../../shared/i18n/notifications';
+import { resolveAppLocale } from '../../shared/constants/languages';
 import { sendToUser } from './fcm.service';
 
 export interface CreateNotificationInput {
@@ -12,6 +14,9 @@ export interface CreateNotificationInput {
   actionLink?: string;
   title: string;
   body: string;
+  titleKey?: string;
+  bodyKey?: string;
+  templateParams?: TemplateParams;
   payload?: Record<string, any>;
   alertId?: string;
   isTest?: boolean;
@@ -116,19 +121,22 @@ export async function getOrCreateNotificationSettings(userId: string): Promise<a
   }
 
   // Create default settings based on role
+  const safetyDefault = role === 'FAMILY' ? defaultCriticalPref !== 'NONE' : true;
   const insertRes = await pool.query(
     `INSERT INTO notification_settings (
       user_id, role,
       reminder_sounds, reminder_vibration, reminder_volume, reminder_frequency,
       alert_categories, quiet_hours_start, quiet_hours_end, escalation_pref,
-      digest_frequency, critical_alert_pref
+      digest_frequency, critical_alert_pref,
+      safety_alerts_enabled, routine_reminders_enabled, care_circle_updates_enabled, general_updates_enabled
     ) VALUES (
       $1, $2,
       TRUE, TRUE, 1.0, 5,
-      '["GEOFENCE", "SOS", "OFFLINE", "ROUTINE"]'::jsonb, NULL, NULL, 'IMMEDIATE',
-      $3, $4
+      '["GEOFENCE", "SOS", "OFFLINE", "ROUTINE", "CARE_CIRCLE", "GENERAL"]'::jsonb, NULL, NULL, 'IMMEDIATE',
+      $3, $4,
+      $5, TRUE, TRUE, TRUE
     ) RETURNING *`,
-    [userId, role, defaultDigestFreq, defaultCriticalPref]
+    [userId, role, defaultDigestFreq, defaultCriticalPref, safetyDefault]
   );
 
   return insertRes.rows[0];
@@ -137,7 +145,7 @@ export async function getOrCreateNotificationSettings(userId: string): Promise<a
 const NotificationSettingsPatchSchema = z.object({
   reminder_sounds: z.boolean().optional(),
   reminder_vibration: z.boolean().optional(),
-  alert_categories: z.array(z.enum(['GEOFENCE', 'SOS', 'OFFLINE', 'ROUTINE'])).optional(),
+  alert_categories: z.array(z.enum(['GEOFENCE', 'SOS', 'OFFLINE', 'ROUTINE', 'CARE_CIRCLE', 'GENERAL'])).optional(),
   digest_frequency: z.enum(['NONE', 'DAILY', 'WEEKLY']).optional(),
   critical_alert_pref: z.enum(['ALL', 'SOS_ONLY', 'NONE']).optional(),
   reminder_volume: z.number().min(0).max(1).optional(),
@@ -145,6 +153,10 @@ const NotificationSettingsPatchSchema = z.object({
   quiet_hours_start: z.string().nullable().optional(),
   quiet_hours_end: z.string().nullable().optional(),
   escalation_pref: z.string().optional(),
+  safety_alerts_enabled: z.boolean().optional(),
+  routine_reminders_enabled: z.boolean().optional(),
+  care_circle_updates_enabled: z.boolean().optional(),
+  general_updates_enabled: z.boolean().optional(),
 }).strict();
 
 /**
@@ -201,7 +213,8 @@ export async function updateNotificationSettings(
   const allowed = [
     'reminder_sounds', 'reminder_vibration', 'reminder_volume', 'reminder_frequency',
     'alert_categories', 'quiet_hours_start', 'quiet_hours_end', 'escalation_pref',
-    'digest_frequency', 'critical_alert_pref'
+    'digest_frequency', 'critical_alert_pref',
+    'safety_alerts_enabled', 'routine_reminders_enabled', 'care_circle_updates_enabled', 'general_updates_enabled'
   ] as const;
 
   const fields: string[] = [];
@@ -228,8 +241,9 @@ export async function updateNotificationSettings(
   if (!options.skipFamilyMirror && updated?.role === 'FAMILY') {
     const mirrorDigestEnabled = updated.digest_frequency !== 'NONE';
     const mirrorDigestFreq = updated.digest_frequency === 'WEEKLY' ? 'WEEKLY' : 'DAILY';
-    const mirrorSos = updated.critical_alert_pref !== 'NONE';
-    const mirrorBreach = updated.critical_alert_pref === 'ALL';
+    const safetyAllowed = updated.safety_alerts_enabled !== false;
+    const mirrorSos = safetyAllowed && updated.critical_alert_pref !== 'NONE';
+    const mirrorBreach = safetyAllowed && updated.critical_alert_pref === 'ALL';
     await pool.query(
       `UPDATE family_profiles
        SET notify_on_daily_digest = $2,
@@ -243,6 +257,86 @@ export async function updateNotificationSettings(
   }
 
   return updated;
+}
+
+export function shouldDeliverRemotePush(
+  settings: any,
+  notificationType: string,
+  priority: string = 'MEDIUM',
+  isTest: boolean = false,
+): boolean {
+  if (!settings) return true;
+  if (isTest) return true;
+
+  const upperType = String(notificationType || 'GENERAL').toUpperCase();
+  const isSos = upperType.includes('SOS');
+  const isGeofence = upperType.includes('ZONE') || upperType.includes('BREACH') || upperType.includes('GEOFENCE');
+  const isOffline = upperType.includes('OFFLINE') || upperType.includes('NO_SIGNAL') || upperType.includes('BATTERY');
+  const isSafety = isSos || isGeofence || isOffline;
+  const isRoutine = upperType.includes('ROUTINE') || upperType.includes('MEDICATION') || upperType.includes('TASK');
+  const isCareCircle =
+    upperType.includes('CARE_CIRCLE') ||
+    upperType.includes('CARE_REQUEST') ||
+    upperType.includes('INVITATION') ||
+    upperType.includes('RELATIONSHIP') ||
+    upperType.includes('PERMISSION') ||
+    upperType.includes('ASSIGNMENT') ||
+    upperType.includes('CAPABILITY') ||
+    upperType.includes('MEMORY');
+  const isCriticalEvent = isSos || isGeofence || priority === 'HIGH';
+
+  if (isSafety && settings.safety_alerts_enabled === false) return false;
+  if (isRoutine && settings.routine_reminders_enabled === false) return false;
+  if (isCareCircle && settings.care_circle_updates_enabled === false) return false;
+  if (!isSafety && !isRoutine && !isCareCircle && upperType !== 'DIGEST' && settings.general_updates_enabled === false) {
+    return false;
+  }
+
+  if (settings.role === 'CAREGIVER') {
+    const categories: string[] = Array.isArray(settings.alert_categories)
+      ? settings.alert_categories
+      : [];
+    const mappedCategory = isSos
+      ? 'SOS'
+      : isGeofence
+        ? 'GEOFENCE'
+        : isOffline
+          ? 'OFFLINE'
+          : isRoutine
+            ? 'ROUTINE'
+            : null;
+
+    if (mappedCategory && categories.length > 0 && !categories.includes(mappedCategory)) {
+      return false;
+    }
+
+    if (!isSos && priority !== 'HIGH') {
+      if (isWithinQuietHours(settings.quiet_hours_start, settings.quiet_hours_end)) {
+        return false;
+      }
+    }
+  } else if (settings.role === 'FAMILY') {
+    if (upperType === 'DIGEST') {
+      return settings.digest_frequency !== 'NONE';
+    }
+    if (isCriticalEvent) {
+      if (settings.critical_alert_pref === 'NONE') return false;
+      if (settings.critical_alert_pref === 'SOS_ONLY' && !isSos) return false;
+    }
+    if (!isSos && priority !== 'HIGH') {
+      if (isWithinQuietHours(settings.quiet_hours_start, settings.quiet_hours_end)) {
+        return false;
+      }
+    }
+  } else if (settings.role === 'PATIENT') {
+    if (!isSos && priority !== 'HIGH') {
+      if (isWithinQuietHours(settings.quiet_hours_start, settings.quiet_hours_end)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -259,12 +353,16 @@ export async function createInAppNotification(input: CreateNotificationInput): P
     actionLink = null,
     title,
     body,
+    titleKey = null,
+    bodyKey = null,
+    templateParams = {},
     payload = {},
     alertId = null,
     isTest = false,
   } = input;
 
   const cleanPayload = sanitizeNotificationPayload(payload);
+  const cleanTemplateParams = sanitizeNotificationPayload(templateParams);
   const resolvedPatientId =
     patientId ??
     (typeof cleanPayload.patientId === 'string' && VALID_UUID_RE.test(cleanPayload.patientId)
@@ -281,65 +379,37 @@ export async function createInAppNotification(input: CreateNotificationInput): P
         : null);
 
   try {
-    // 1. Fetch user's settings to check eligibility
-    const settings = await getOrCreateNotificationSettings(userId);
-    let shouldSendPush = true;
-    const upperType = String(notificationType || 'GENERAL').toUpperCase();
-    const isSos = upperType.includes('SOS');
-    const isGeofence = upperType.includes('ZONE') || upperType.includes('BREACH') || upperType.includes('GEOFENCE');
-    const isOffline = upperType.includes('OFFLINE') || upperType.includes('NO_SIGNAL') || upperType.includes('BATTERY');
-    const isRoutine = upperType.includes('ROUTINE') || upperType.includes('TASK');
-    const isCriticalEvent = isSos || isGeofence || priority === 'HIGH';
+    // 1. Fetch user's settings and app_locale
+    const [settings, localeRes] = await Promise.all([
+      getOrCreateNotificationSettings(userId),
+      pool.query(`SELECT app_locale FROM users WHERE id = $1 LIMIT 1`, [userId]).catch(() => ({ rows: [] as any[] })),
+    ]);
+    const recipientLocale = resolveAppLocale(localeRes.rows[0]?.app_locale);
+    const shouldSendPush = shouldDeliverRemotePush(settings, notificationType, priority, Boolean(isTest));
 
-    // Apply settings-based push delivery policy
-    if (settings.role === 'CAREGIVER') {
-      const categories: string[] = Array.isArray(settings.alert_categories)
-        ? settings.alert_categories
-        : [];
-      const mappedCategory = isSos
-        ? 'SOS'
-        : isGeofence
-          ? 'GEOFENCE'
-          : isOffline
-            ? 'OFFLINE'
-            : isRoutine
-              ? 'ROUTINE'
-              : null;
-
-      if (mappedCategory && !categories.includes(mappedCategory)) {
-        shouldSendPush = false;
-      }
-
-      if (shouldSendPush && !isSos && priority !== 'HIGH') {
-        if (isWithinQuietHours(settings.quiet_hours_start, settings.quiet_hours_end)) {
-          shouldSendPush = false;
-        }
-      }
-    } else if (settings.role === 'FAMILY') {
-      if (upperType === 'DIGEST') {
-        shouldSendPush = settings.digest_frequency !== 'NONE';
-      } else if (isCriticalEvent) {
-        if (settings.critical_alert_pref === 'NONE') {
-          shouldSendPush = false;
-        } else if (settings.critical_alert_pref === 'SOS_ONLY' && !isSos) {
-          shouldSendPush = false;
-        }
-      }
-    }
+    const renderedTitle = titleKey
+      ? formatBackendTemplate(titleKey, recipientLocale, cleanTemplateParams, title)
+      : title;
+    const renderedBody = bodyKey
+      ? formatBackendTemplate(bodyKey, recipientLocale, cleanTemplateParams, body)
+      : body;
 
     // 2. Insert into notification_logs database table
     const effectiveRole = recipientRole || settings.role;
     const result = await pool.query(
       `INSERT INTO notification_logs (
-        user_id, alert_id, channel, title, body, payload, delivered, delivered_at,
-        recipient_role, patient_id, notification_type, priority, action_link, is_test
-      ) VALUES ($1, $2, 'WEBSOCKET', $3, $4, $5, TRUE, NOW(), $6, $7, $8, $9, $10, $11)
+        user_id, alert_id, channel, title, body, title_key, body_key, template_params,
+        payload, delivered, delivered_at, recipient_role, patient_id, notification_type, priority, action_link, is_test
+      ) VALUES ($1, $2, 'WEBSOCKET', $3, $4, $5, $6, $7, $8, TRUE, NOW(), $9, $10, $11, $12, $13, $14)
       RETURNING *`,
       [
         userId,
         resolvedAlertId,
-        title,
-        body,
+        renderedTitle,
+        renderedBody,
+        titleKey,
+        bodyKey,
+        JSON.stringify(cleanTemplateParams),
         JSON.stringify(cleanPayload),
         effectiveRole,
         resolvedPatientId,
@@ -366,7 +436,12 @@ export async function createInAppNotification(input: CreateNotificationInput): P
       console.warn('[NotificationService] WebSocket broadcast failed:', wsErr);
     }
 
-    // 4. Send FCM Push Notification if permitted (never leak coordinates in push payloads)
+    // 4. Send lock-screen-safe FCM Push Notification if permitted
+    let deliveryStats: { attemptedTokens: number; acceptedTokens: number; rejectedTokens: number; messageIds?: string[] } = {
+      attemptedTokens: 0,
+      acceptedTokens: 0,
+      rejectedTokens: 0,
+    };
     if (shouldSendPush) {
       try {
         const dataPayload: Record<string, string> = {
@@ -378,6 +453,8 @@ export async function createInAppNotification(input: CreateNotificationInput): P
         if (notification.content_access_allowed && actionLink) {
           dataPayload.action_link = actionLink;
         }
+        if (resolvedAlertId) dataPayload.alert_id = String(resolvedAlertId);
+        if (resolvedPatientId) dataPayload.patient_id = String(resolvedPatientId);
 
         if (notification.content_access_allowed) {
           Object.entries(cleanPayload).forEach(([key, val]) => {
@@ -386,11 +463,33 @@ export async function createInAppNotification(input: CreateNotificationInput): P
           });
         }
 
-        await sendToUser(userId, {
-          title: notification.content_access_allowed ? title : 'SureStep Update',
-          body: notification.content_access_allowed ? body : 'Open SureStep to review your notification.',
-          data: dataPayload,
-        });
+        deliveryStats = await sendToUser(
+          userId,
+          {
+            title: notification.content_access_allowed
+              ? renderedTitle
+              : formatBackendTemplate('push.defaultTitle', recipientLocale),
+            body: notification.content_access_allowed
+              ? renderedBody
+              : formatBackendTemplate('push.defaultBody', recipientLocale),
+            data: dataPayload,
+          },
+          {
+            notificationId: String(notification.id),
+            lockScreenSafe: true,
+            locale: recipientLocale,
+          },
+        );
+
+        if (deliveryStats.attemptedTokens > 0 || deliveryStats.acceptedTokens > 0) {
+          await pool.query(
+            `UPDATE notification_logs
+             SET push_dispatched_at = COALESCE(push_dispatched_at, NOW()),
+                 push_accepted_count = COALESCE(push_accepted_count, 0) + $2
+             WHERE id = $1`,
+            [notification.id, Number(deliveryStats.acceptedTokens || 0)],
+          ).catch(() => {});
+        }
       } catch (fcmErr) {
         console.warn('[NotificationService] FCM push notification dispatch failed:', fcmErr);
       }
@@ -398,7 +497,10 @@ export async function createInAppNotification(input: CreateNotificationInput): P
       console.log(`[NotificationService] FCM push skipped for user ${userId} per notification settings`);
     }
 
-    return notification;
+    return {
+      ...notification,
+      delivery_stats: deliveryStats,
+    };
   } catch (err) {
     console.error('[NotificationService] Failed to create notification:', err);
     throw err;
@@ -584,6 +686,9 @@ export async function resolveNotificationsAccessForCaller(
         action_link: null,
         title: 'Content unavailable',
         body: 'Current access to this notification is no longer active.',
+        title_key: 'notifications.redactedTitle',
+        body_key: 'notifications.redactedBody',
+        template_params: {},
         payload: { redacted: true },
         delivered: Boolean(row.delivered),
         is_read: Boolean(row.is_read),
@@ -593,10 +698,14 @@ export async function resolveNotificationsAccessForCaller(
         content_access_allowed: false,
       });
     } else {
+      const cleanParams = sanitizeNotificationPayload(row.template_params);
       out.push({
         ...row,
         patient_id: patientId ?? row.patient_id ?? null,
         alert_id: alertId ?? row.alert_id ?? null,
+        title_key: row.title_key ?? null,
+        body_key: row.body_key ?? null,
+        template_params: cleanParams,
         payload: cleanPayload,
         content_access_allowed: true,
       });
@@ -748,7 +857,7 @@ export async function runDigestSweep(frequency: 'DAILY' | 'WEEKLY'): Promise<{ s
   const dateKey = new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'Asia/Kolkata' }).format(new Date());
 
   const recipientsRes = await pool.query(
-    `SELECT DISTINCT u.id AS user_id, c.id AS circle_id, c.name AS circle_name, pca.patient_id, pu.name AS patient_name
+    `SELECT DISTINCT u.id AS user_id, u.app_locale, c.id AS circle_id, c.name AS circle_name, pca.patient_id, pu.name AS patient_name
      FROM users u
      LEFT JOIN notification_settings ns ON ns.user_id = u.id
      LEFT JOIN family_profiles fp ON fp.user_id = u.id
@@ -790,6 +899,17 @@ export async function runDigestSweep(frequency: 'DAILY' | 'WEEKLY'): Promise<{ s
 
     const completedRoutines = Number(statsRes.rows[0]?.completed_routines ?? 0);
     const openIncidents = Number(statsRes.rows[0]?.open_incidents ?? 0);
+    const periodKey = days === 1 ? 'notifications.period24Hours' : 'notifications.period7Days';
+    const periodLabel = formatBackendTemplate(periodKey, row.app_locale);
+    const titleKey = frequency === 'WEEKLY' ? 'notifications.digestWeeklyTitle' : 'notifications.digestDailyTitle';
+    const bodyKey = 'notifications.digestBody';
+    const templateParams = {
+      patientName: row.patient_name,
+      completedCount: completedRoutines,
+      incidentCount: openIncidents,
+      periodLabel,
+      periodKey,
+    };
 
     await createInAppNotification({
       userId: row.user_id,
@@ -797,8 +917,11 @@ export async function runDigestSweep(frequency: 'DAILY' | 'WEEKLY'): Promise<{ s
       patientId: row.patient_id,
       notificationType: 'DIGEST',
       priority: 'LOW',
+      titleKey,
+      bodyKey,
+      templateParams,
       title: `${frequency === 'WEEKLY' ? 'Weekly' : 'Daily'} Summary · ${row.patient_name}`,
-      body: `${completedRoutines} completed routine${completedRoutines === 1 ? '' : 's'} in the past ${days === 1 ? '24 hours' : '7 days'}; ${openIncidents} open safety incident${openIncidents === 1 ? '' : 's'}.`,
+      body: `${completedRoutines} completed routines in the last ${days === 1 ? '24 hours' : '7 days'}; ${openIncidents} open safety incidents.`,
       payload: {
         digest_key: dedupTag,
         circleId: row.circle_id,
@@ -810,4 +933,158 @@ export async function runDigestSweep(frequency: 'DAILY' | 'WEEKLY'): Promise<{ s
   }
 
   return { sentCount };
+}
+
+/**
+ * Record an authenticated, idempotent client receipt or open acknowledgment for a notification.
+ * Only client-submitted RECEIVED/OPENED events advance delivery beyond provider acceptance.
+ */
+export async function recordNotificationAck(
+  notificationId: string,
+  caller: { id: string; role: string },
+  ackType: 'RECEIVED' | 'OPENED',
+  installationId?: string,
+) {
+  if (!VALID_UUID_RE.test(notificationId)) {
+    throw new AppError('VALIDATION_ERROR', 'Invalid notification ID', 400);
+  }
+
+  const instKey = installationId && String(installationId).trim()
+    ? String(installationId).trim().slice(0, 128)
+    : 'unknown';
+
+  const existing = await pool.query(
+    `SELECT * FROM notification_logs WHERE id = $1 AND user_id = $2 LIMIT 1`,
+    [notificationId, caller.id],
+  );
+  if (!existing.rows[0]) {
+    throw new AppError('NOT_FOUND', 'Notification not found', 404);
+  }
+
+  await pool.query(
+    `INSERT INTO notification_receipt_acks (notification_id, user_id, installation_id, ack_type, acknowledged_at)
+     VALUES ($1, $2, $3, $4, NOW())
+     ON CONFLICT ON CONSTRAINT uq_receipt_ack
+       DO UPDATE SET acknowledged_at = NOW()`,
+    [notificationId, caller.id, instKey, ackType],
+  ).catch(() => {});
+
+  const updateRes = ackType === 'OPENED'
+    ? await pool.query(
+        `UPDATE notification_logs
+         SET received_at = COALESCE(received_at, NOW()),
+             opened = TRUE,
+             opened_at = COALESCE(opened_at, NOW()),
+             is_read = TRUE,
+             read_at = COALESCE(read_at, NOW())
+         WHERE id = $1 AND user_id = $2
+         RETURNING *`,
+        [notificationId, caller.id],
+      )
+    : await pool.query(
+        `UPDATE notification_logs
+         SET received_at = COALESCE(received_at, NOW())
+         WHERE id = $1 AND user_id = $2
+         RETURNING *`,
+        [notificationId, caller.id],
+      );
+
+  const row = updateRes.rows[0] || existing.rows[0];
+  const [[notification], unread_count] = await Promise.all([
+    resolveNotificationsAccessForCaller([row], caller),
+    getUnreadNotificationCount(caller.id),
+  ]);
+
+  if (ackType === 'OPENED') {
+    try {
+      const { io } = await import('../../server');
+      io?.to(`user:${caller.id}`).emit('notification:read', {
+        notificationId,
+        unread_count,
+      });
+    } catch (_) {}
+  }
+
+  return {
+    notification,
+    ack_type: ackType,
+    unread_count,
+  };
+}
+
+/**
+ * Aggregate the full SOS / safety alert delivery lifecycle across:
+ *   incident_created -> in_app_notifications_created -> push_dispatch_attempted ->
+ *   push_provider_accepted -> client_receipt_acknowledged -> opened
+ */
+export async function getAlertDeliveryStatus(
+  alertId: string,
+  caller: { id: string; role: string },
+) {
+  const { authoritativeSafetyService } = await import('../alerts/authoritative-safety.service');
+  const alert = await authoritativeSafetyService.getAlertDetail(alertId, caller);
+
+  const logsRes = await pool.query(
+    `SELECT
+       COUNT(*)::int AS in_app_notifications_created,
+       COUNT(*) FILTER (WHERE push_dispatched_at IS NOT NULL)::int AS push_dispatched_count,
+       COALESCE(SUM(push_accepted_count), 0)::int AS push_provider_accepted_count,
+       COUNT(*) FILTER (WHERE received_at IS NOT NULL)::int AS client_receipt_acknowledged_count,
+       COUNT(*) FILTER (WHERE opened = TRUE)::int AS opened_count
+     FROM notification_logs
+     WHERE alert_id = $1`,
+    [alertId],
+  );
+
+  const attemptsRes = await pool.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE nda.status IN ('ACCEPTED', 'REJECTED'))::int AS push_tokens_attempted,
+       COUNT(*) FILTER (WHERE nda.status = 'ACCEPTED')::int AS accepted_attempts,
+       COUNT(*) FILTER (WHERE nda.status = 'REJECTED')::int AS rejected_attempts
+     FROM notification_delivery_attempts nda
+     JOIN notification_logs nl ON nl.id = nda.notification_id
+     WHERE nl.alert_id = $1`,
+    [alertId],
+  ).catch(() => ({ rows: [] as any[] }));
+
+  const summary = logsRes.rows[0] || {};
+  const attempts = attemptsRes.rows[0] || {};
+
+  const inAppCreated = Number(summary.in_app_notifications_created ?? 0);
+  const pushDispatchedCount = Number(summary.push_dispatched_count ?? 0);
+  const pushTokensAttempted = Number(attempts.push_tokens_attempted ?? pushDispatchedCount);
+  const pushProviderAcceptedCount = Number(
+    attempts.accepted_attempts ?? summary.push_provider_accepted_count ?? 0,
+  );
+  const pushProviderAccepted = pushProviderAcceptedCount > 0;
+  const clientReceiptAcknowledgedCount = Number(summary.client_receipt_acknowledged_count ?? 0);
+  const clientReceiptAcknowledged = clientReceiptAcknowledgedCount > 0;
+  const openedCount = Number(summary.opened_count ?? 0);
+  const confirmedDelivery = clientReceiptAcknowledged || openedCount > 0;
+
+  let delivery_status: string = 'incident_created_only';
+  if (openedCount > 0) delivery_status = 'opened';
+  else if (clientReceiptAcknowledged) delivery_status = 'client_receipt_acknowledged';
+  else if (pushProviderAccepted) delivery_status = 'push_provider_accepted';
+  else if (pushTokensAttempted > 0 || pushDispatchedCount > 0) delivery_status = 'push_dispatch_attempted';
+  else if (inAppCreated > 0) delivery_status = 'in_app_created_only';
+
+  return {
+    alert_id: alert.id,
+    patient_id: alert.patient_id,
+    alert_type: alert.alert_type,
+    alert_status: alert.status,
+    triggered_at: alert.triggered_at,
+    incident_created: true,
+    in_app_notifications_created: inAppCreated,
+    push_dispatch_attempted: pushTokensAttempted > 0 || pushDispatchedCount > 0,
+    push_tokens_attempted: pushTokensAttempted,
+    push_provider_accepted_count: pushProviderAcceptedCount,
+    push_provider_accepted: pushProviderAccepted,
+    client_receipt_acknowledged_count: clientReceiptAcknowledgedCount,
+    client_receipt_acknowledged: clientReceiptAcknowledged,
+    opened_count: openedCount,
+    confirmed_delivery: confirmedDelivery,
+    delivery_status,
+  };
 }

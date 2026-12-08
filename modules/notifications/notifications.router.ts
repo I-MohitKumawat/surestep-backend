@@ -16,26 +16,78 @@ import { requireRelationship } from '../../shared/middleware/requireRelationship
 import { asyncHandler, ok, created } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
 import pool from '../../db/config';
-import { upsertDeviceToken } from './fcm.service';
+import { upsertDeviceToken, unregisterCurrentDevice } from './fcm.service';
+import { getSchedulerHealth } from './routine-reminder.scheduler';
 import { z } from 'zod';
 
 const router = Router();
 router.use(authenticate);
 
-// ─── FCM Device Token Registration ───────────────────────────────────────────
+// ─── FCM Device Token Registration & Unregistration ──────────────────────────
 
 const DeviceSchema = z.object({
   device_token: z.string().min(10),
   device_type:  z.enum(['PHONE_IOS', 'PHONE_ANDROID']),
   device_name:  z.string().optional(),
   app_version:  z.string().optional(),
+  installation_id: z.string().min(4).max(128).optional(),
+  transport: z.enum(['FCM', 'EXPO']).optional(),
+});
+
+const UnregisterDeviceSchema = z.object({
+  installation_id: z.string().min(4).max(128).optional(),
+  device_token: z.string().min(10).optional(),
+}).refine((val) => Boolean(val.installation_id || val.device_token), {
+  message: 'Either installation_id or device_token is required',
 });
 
 router.post('/devices/register',
   asyncHandler(async (req: Request, res: Response) => {
-    const { device_token, device_type, device_name, app_version } = DeviceSchema.parse(req.body);
-    await upsertDeviceToken(req.user!.id, device_token, device_type, device_name, app_version);
-    created(res, { registered: true });
+    const { device_token, device_type, device_name, app_version, installation_id, transport } = DeviceSchema.parse(req.body);
+    await upsertDeviceToken(req.user!.id, device_token, device_type, device_name, app_version, {
+      installationId: installation_id,
+      transport,
+    });
+    created(res, {
+      registered: true,
+      transport: transport ?? (device_token.startsWith('ExponentPushToken[') || device_token.startsWith('ExpoPushToken[') ? 'EXPO' : 'FCM'),
+      installation_id: installation_id ?? null,
+    });
+  }),
+);
+
+router.post('/devices/unregister',
+  asyncHandler(async (req: Request, res: Response) => {
+    const parsed = UnregisterDeviceSchema.parse(req.body ?? {});
+    const result = await unregisterCurrentDevice(req.user!.id, {
+      installationId: parsed.installation_id,
+      deviceToken: parsed.device_token,
+    });
+    ok(res, { unregistered: true, deleted_count: result.deletedCount });
+  }),
+);
+
+router.delete('/devices/current',
+  asyncHandler(async (req: Request, res: Response) => {
+    const rawInst = typeof req.query.installation_id === 'string'
+      ? req.query.installation_id
+      : typeof req.body?.installation_id === 'string'
+        ? req.body.installation_id
+        : undefined;
+    const rawToken = typeof req.query.device_token === 'string'
+      ? req.query.device_token
+      : typeof req.body?.device_token === 'string'
+        ? req.body.device_token
+        : undefined;
+    const parsed = UnregisterDeviceSchema.parse({
+      installation_id: rawInst,
+      device_token: rawToken,
+    });
+    const result = await unregisterCurrentDevice(req.user!.id, {
+      installationId: parsed.installation_id,
+      deviceToken: parsed.device_token,
+    });
+    ok(res, { unregistered: true, deleted_count: result.deletedCount });
   }),
 );
 
@@ -66,9 +118,11 @@ router.post('/sos/patient/:patientId',
     const { alert, delivery } = await authoritativeSafetyService.triggerSOSWithDelivery(patientId, lat, lng);
 
     ok(res, {
-      message: delivery.emergency_notified
-        ? 'SOS triggered'
-        : 'SOS recorded, but no external Care Circle emergency notification was delivered',
+      message: delivery.push_provider_accepted
+        ? 'SOS incident recorded and push notification accepted by push provider (end-device receipt unconfirmed)'
+        : delivery.in_app_notifications_created > 0
+          ? 'SOS incident recorded and in-app Care Circle alert created (push device delivery not confirmed)'
+          : 'SOS incident recorded, but no external Care Circle emergency notification was created or delivered',
       alert,
       delivery,
     });
@@ -230,12 +284,14 @@ router.get('/caregiver/feed',
 // ─── Notification Settings Imports ─────────────────────────────────────────────
 import {
   createInAppNotification,
+  getAlertDeliveryStatus,
   getNotificationDetailForUser,
   getNotificationHistoryPage,
   getOrCreateNotificationSettings,
   getUnreadNotificationCount,
   markAllNotificationsReadForUser,
   markNotificationReadForUser,
+  recordNotificationAck,
   updateNotificationSettings,
 } from './notification.service';
 
@@ -314,6 +370,24 @@ router.get('/notifications/:id',
   }),
 );
 
+const AckReceiptSchema = z.object({
+  ack_type: z.enum(['RECEIVED', 'OPENED']).default('RECEIVED'),
+  installation_id: z.string().min(1).max(128).optional(),
+});
+
+router.post('/:id/ack-receipt',
+  asyncHandler(async (req: Request, res: Response) => {
+    const parsed = AckReceiptSchema.parse(req.body ?? {});
+    const result = await recordNotificationAck(
+      req.params.id,
+      { id: req.user!.id, role: req.user!.role },
+      parsed.ack_type,
+      parsed.installation_id,
+    );
+    ok(res, result);
+  }),
+);
+
 router.post('/:id/read',
   asyncHandler(async (req: Request, res: Response) => {
     const result = await markNotificationReadForUser(req.params.id, {
@@ -331,6 +405,15 @@ router.post('/read-all',
   }),
 );
 
+router.get('/scheduler/health',
+  asyncHandler(async (_req: Request, res: Response) => {
+    const health = await getSchedulerHealth({
+      redisBullEnabled: process.env.SURESTEP_REDIS_BULL_ACTIVE === 'true',
+    });
+    ok(res, { scheduler: health });
+  }),
+);
+
 // ─── Test / Validation Endpoints (Non-Production Only) ────────────────────────
 
 /** POST /alerts/test/notification — create a test notification for the caller in dev/test only. */
@@ -339,16 +422,30 @@ router.post('/test/notification',
     if (process.env.NODE_ENV === 'production') {
       throw new AppError('FORBIDDEN', 'Notification test endpoint is disabled in production', 403);
     }
+    const timeLabel = new Date().toLocaleTimeString();
     const notification = await createInAppNotification({
       userId:           req.user!.id,
       notificationType: 'TEST_NOTIFICATION',
       priority:         'MEDIUM',
-      title:            '🔔 Test Notification',
-      body:             `This is a test notification triggered at ${new Date().toLocaleTimeString()}.`,
+      titleKey:         'notifications.testTitle',
+      bodyKey:          'notifications.testBody',
+      templateParams:   { timeLabel },
+      title:            'Test Notification',
+      body:             `This is a test notification triggered at ${timeLabel}.`,
       payload:          { isTest: true, triggeredAt: new Date().toISOString() },
       isTest:           true,
     });
     created(res, { notification });
+  }),
+);
+
+router.get('/:alertId/delivery-status',
+  asyncHandler(async (req: Request, res: Response) => {
+    const delivery = await getAlertDeliveryStatus(req.params.alertId, {
+      id: req.user!.id,
+      role: req.user!.role,
+    });
+    ok(res, { delivery });
   }),
 );
 

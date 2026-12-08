@@ -25,6 +25,7 @@ const opts = { redis: REDIS_URL };
 
 export const orientationQueue       = new Bull('daily-orientation',   opts);
 export const routineSweepQueue      = new Bull('routine-sweep',       opts);
+export const routineReminderQueue   = new Bull('routine-reminder',    opts);
 export const careRequestExpiryQueue = new Bull('care-request-expiry', opts);
 export const digestDailyQueue       = new Bull('family-digest-daily', opts);
 export const digestWeeklyQueue      = new Bull('family-digest-weekly', opts);
@@ -46,16 +47,13 @@ orientationQueue.process(async (job) => {
   );
   if (alreadySent.rows[0]) return { skipped: true };
 
-  // Fetch patient name for script
-  const user = await pool.query('SELECT name, preferred_language FROM users WHERE id = $1', [patientId]);
+  // Fetch patient name and app_locale for script
+  const user = await pool.query('SELECT name, preferred_language, app_locale FROM users WHERE id = $1', [patientId]);
   if (!user.rows[0]) return;
 
-  const { name } = user.rows[0];
-  const now = new Date();
-  const day  = now.toLocaleDateString('en-IN', { weekday: 'long' });
-  const date = now.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
-
-  const script = `Good morning ${name}! Today is ${day}, ${date}. Hope you have a wonderful day ahead.`;
+  const { name, app_locale, preferred_language } = user.rows[0];
+  const { getOrientationScript } = await import('../shared/i18n/notifications');
+  const script = getOrientationScript(app_locale || preferred_language, name, new Date());
 
   await pool.query(
     `INSERT INTO voice_messages (patient_id, trigger_type, script, status)
@@ -78,6 +76,12 @@ routineSweepQueue.process(async (_job) => {
     ...routineResult,
     noticesTransitioned: noticeResult.transitionedCount,
   };
+});
+
+/** Routine & medication reminder scheduler (durable PG outbox dispatch) */
+routineReminderQueue.process(async (_job) => {
+  const { runRoutineReminderSweep } = await import('../modules/notifications/routine-reminder.scheduler');
+  return runRoutineReminderSweep(new Date());
 });
 
 /** Care Request Expiry sweep: marks expired PENDING requests and notifies requesters every 15 min */
@@ -111,34 +115,39 @@ digestWeeklyQueue.process(async () => {
 export async function scheduleJobs() {
   // Clear previous repeatable schedules before re-registering
   await Promise.all([
-    routineSweepQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
-    careRequestExpiryQueue.removeRepeatable({ cron: '*/15 * * * *', tz: 'Asia/Kolkata' }),
-    digestDailyQueue.removeRepeatable({ cron: '0 20 * * *', tz: 'Asia/Kolkata' }),
-    digestWeeklyQueue.removeRepeatable({ cron: '0 20 * * 0', tz: 'Asia/Kolkata' }),
+    routineSweepQueue.removeRepeatable({ cron: '*/15 * * * *', tz: JOB_TIMEZONE }),
+    routineReminderQueue.removeRepeatable({ cron: '* * * * *', tz: JOB_TIMEZONE }),
+    careRequestExpiryQueue.removeRepeatable({ cron: '*/15 * * * *', tz: JOB_TIMEZONE }),
+    digestDailyQueue.removeRepeatable({ cron: '0 20 * * *', tz: JOB_TIMEZONE }),
+    digestWeeklyQueue.removeRepeatable({ cron: '0 20 * * 0', tz: JOB_TIMEZONE }),
   ]).catch(() => {});
 
-  // In V1 authoritative architecture: routine occurrence materialization and
-  // state sweeps run every 15 minutes; care requests expire after 48h (Workflow 05 §4).
+  // In V1 authoritative architecture: routine occurrence materialization runs every 15 min,
+  // durable reminder/overdue dispatch sweeps every 1 min, and care requests expire after 48h.
   await Promise.all([
     careRequestExpiryQueue.add({}, {
-      repeat: { cron: '*/15 * * * *', tz: 'Asia/Kolkata' },
+      repeat: { cron: '*/15 * * * *', tz: JOB_TIMEZONE },
       jobId: 'care-request-expiry-repeat',
     }),
     routineSweepQueue.add({}, {
-      repeat: { cron: '*/15 * * * *', tz: 'Asia/Kolkata' },
+      repeat: { cron: '*/15 * * * *', tz: JOB_TIMEZONE },
       jobId: 'routine-sweep-repeat',
     }),
+    routineReminderQueue.add({}, {
+      repeat: { cron: '* * * * *', tz: JOB_TIMEZONE },
+      jobId: 'routine-reminder-repeat',
+    }),
     digestDailyQueue.add({}, {
-      repeat: { cron: '0 20 * * *', tz: 'Asia/Kolkata' },
+      repeat: { cron: '0 20 * * *', tz: JOB_TIMEZONE },
       jobId: 'family-digest-daily-repeat',
     }),
     digestWeeklyQueue.add({}, {
-      repeat: { cron: '0 20 * * 0', tz: 'Asia/Kolkata' },
+      repeat: { cron: '0 20 * * 0', tz: JOB_TIMEZONE },
       jobId: 'family-digest-weekly-repeat',
     }),
   ]);
 
-  console.log('[Jobs] Canonical background job queues scheduled (routine sweep, care request expiry, daily/weekly digests)');
+  console.log('[Jobs] Canonical background job queues scheduled (routine sweep, routine reminder outbox, care request expiry, daily/weekly digests)');
 }
 
 /**
@@ -156,6 +165,7 @@ export async function queueOrientationForPatient(patientId: string) {
 // Error handlers
 orientationQueue.on('failed', (job, err) => console.error(`[orientation:failed] ${job.id}`, err));
 routineSweepQueue.on('failed', (job, err) => console.error(`[routineSweep:failed] ${job.id}`, err));
+routineReminderQueue.on('failed', (job, err) => console.error(`[routineReminder:failed] ${job.id}`, err));
 careRequestExpiryQueue.on('failed', (job, err) => console.error(`[careRequestExpiry:failed] ${job.id}`, err));
 digestDailyQueue.on('failed', (job, err) => console.error(`[digestDaily:failed] ${job.id}`, err));
 digestWeeklyQueue.on('failed', (job, err) => console.error(`[digestWeekly:failed] ${job.id}`, err));

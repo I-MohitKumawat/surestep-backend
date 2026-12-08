@@ -1,7 +1,7 @@
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import { normalizeRoleId } from '../../shared/constants/careTaxonomy';
-import { resolvePreferredLanguage } from '../../shared/constants/languages';
+import { resolveAppLocale, resolvePreferredLanguage } from '../../shared/constants/languages';
 import {
   CaregiverServiceCreateSchema,
   CaregiverServicePublishSchema,
@@ -728,6 +728,8 @@ export function mapSelfCaregiverUserRow(row: any) {
     city: row.service_city || row.city || null,
     preferred_language: resolvePreferredLanguage(row.preferred_language),
     preferredLanguage: resolvePreferredLanguage(row.preferred_language),
+    app_locale: resolveAppLocale(row.app_locale),
+    appLocale: resolveAppLocale(row.app_locale),
     headline: row.headline || null,
     professional_role: row.professional_role ? normalizeRoleId(row.professional_role) : null,
     professionalRole: row.professional_role ? normalizeRoleId(row.professional_role) : null,

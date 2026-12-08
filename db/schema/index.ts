@@ -34,6 +34,7 @@ export const users = pgTable('users', {
   dateOfBirth: date('date_of_birth'),
   gender: varchar('gender', { length: 20 }),
   preferredLanguage: varchar('preferred_language', { length: 10 }).notNull().default('en'),
+  appLocale: varchar('app_locale', { length: 10 }).notNull().default('en'),
   city: varchar('city', { length: 100 }),
   photoUrl: text('photo_url'),
   isActive: boolean('is_active').notNull().default(true),
@@ -51,6 +52,8 @@ export const deviceRegistry = pgTable('device_registry', {
   deviceType: varchar('device_type', { length: 30 }).notNull(),
   deviceToken: text('device_token').notNull(),
   deviceId: varchar('device_id', { length: 200 }),
+  installationId: varchar('installation_id', { length: 128 }),
+  transport: varchar('transport', { length: 20 }).notNull().default('FCM'),
   deviceName: varchar('device_name', { length: 100 }),
   osVersion: varchar('os_version', { length: 20 }),
   appVersion: varchar('app_version', { length: 20 }),
@@ -79,6 +82,7 @@ export const patientProfiles = pgTable('patient_profiles', {
   careNeeds: text('care_needs').array().notNull().default([]),
   safetyConcerns: text('safety_concerns').array().notNull().default([]),
   communicationPreferences: text('communication_preferences').array().notNull().default([]),
+  additionalLanguages: text('additional_languages').array().notNull().default([]),
   otherConditions: text('other_conditions').array().notNull().default([]),
   onboardingSource: varchar('onboarding_source', { length: 30 }).notNull().default('SELF'),
   careMode: varchar('care_mode', { length: 20 }).notNull().default('SELF'),
@@ -181,10 +185,16 @@ export const notificationLogs = pgTable('notification_logs', {
   actionLink: text('action_link'),
   title: varchar('title', { length: 200 }),
   body: text('body'),
+  titleKey: text('title_key'),
+  bodyKey: text('body_key'),
+  templateParams: jsonb('template_params').notNull().default({}),
   delivered: boolean('delivered').notNull().default(false),
   opened: boolean('opened').notNull().default(false),
   deliveredAt: timestamp('delivered_at', { withTimezone: true }),
   openedAt: timestamp('opened_at', { withTimezone: true }),
+  pushDispatchedAt: timestamp('push_dispatched_at', { withTimezone: true }),
+  pushAcceptedCount: integer('push_accepted_count').notNull().default(0),
+  receivedAt: timestamp('received_at', { withTimezone: true }),
   errorMessage: text('error_message'),
   isRead: boolean('is_read').notNull().default(false),
   readAt: timestamp('read_at', { withTimezone: true }),
@@ -381,7 +391,8 @@ export const routineCompletions = pgTable('routine_completions', {
   completionSource: varchar('completion_source', { length: 30 }).notNull(),
   notes: text('notes'),
   completedAt: timestamp('completed_at', { withTimezone: true }).notNull().defaultNow(),
-  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }).notNull().defaultNow(),
+  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }),
+  isLateCompletion: boolean('is_late_completion').notNull().default(false),
 });
 
 export const routineCompletionEvents = pgTable('routine_completion_events', {
@@ -396,7 +407,8 @@ export const routineCompletionEvents = pgTable('routine_completion_events', {
   reason: text('reason'),
   clientOpId: varchar('client_op_id', { length: 128 }),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
-  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }).notNull().defaultNow(),
+  serverReceivedAt: timestamp('server_received_at', { withTimezone: true }),
+  isLateCompletion: boolean('is_late_completion').notNull().default(false),
 });
 
 // ─── Location & Safe Zone Subsystem (TARGET_ARCHITECTURE §3.5) ────────────────
@@ -653,6 +665,65 @@ export type NewSavedOpportunity = typeof savedOpportunities.$inferInsert;
 
 export type MarketplaceReport = typeof marketplaceReports.$inferSelect;
 export type NewMarketplaceReport = typeof marketplaceReports.$inferInsert;
+
+// ─── Member Location Sharing Consent (Migration 037) ─────────────────────────
+export const memberLocationConsents = pgTable('member_location_consents', {
+  userId: uuid('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  sharingEnabled: boolean('sharing_enabled').notNull().default(false),
+  grantedAt: timestamp('granted_at', { withTimezone: true }),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export type MemberLocationConsent = typeof memberLocationConsents.$inferSelect;
+export type NewMemberLocationConsent = typeof memberLocationConsents.$inferInsert;
+
+// ─── Push Outbox, Attempts & Receipt Acks (Migration 038) ───────────────────
+export const notificationDispatchJobs = pgTable('notification_dispatch_jobs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  dedupKey: varchar('dedup_key', { length: 200 }).notNull().unique(),
+  jobKind: varchar('job_kind', { length: 50 }).notNull(),
+  occurrenceId: uuid('occurrence_id').references(() => routineOccurrences.id, { onDelete: 'cascade' }),
+  patientId: uuid('patient_id').references(() => users.id, { onDelete: 'cascade' }),
+  recipientId: uuid('recipient_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  notificationType: varchar('notification_type', { length: 50 }).notNull(),
+  status: varchar('status', { length: 20 }).notNull().default('PENDING'),
+  scheduledFor: timestamp('scheduled_for', { withTimezone: true }).notNull(),
+  attemptCount: integer('attempt_count').notNull().default(0),
+  maxAttempts: integer('max_attempts').notNull().default(3),
+  nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+  lastError: text('last_error'),
+  notificationId: uuid('notification_id').references(() => notificationLogs.id, { onDelete: 'set null' }),
+  dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const notificationDeliveryAttempts = pgTable('notification_delivery_attempts', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  notificationId: uuid('notification_id').references(() => notificationLogs.id, { onDelete: 'cascade' }),
+  dispatchJobId: uuid('dispatch_job_id').references(() => notificationDispatchJobs.id, { onDelete: 'set null' }),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  deviceId: uuid('device_id').references(() => deviceRegistry.id, { onDelete: 'set null' }),
+  transport: varchar('transport', { length: 20 }).notNull(),
+  channelId: varchar('channel_id', { length: 40 }),
+  status: varchar('status', { length: 20 }).notNull(),
+  providerMessageId: text('provider_message_id'),
+  errorCode: varchar('error_code', { length: 100 }),
+  errorMessage: text('error_message'),
+  attemptedAt: timestamp('attempted_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const notificationReceiptAcks = pgTable('notification_receipt_acks', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  notificationId: uuid('notification_id').notNull().references(() => notificationLogs.id, { onDelete: 'cascade' }),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  installationId: varchar('installation_id', { length: 128 }).notNull().default('unknown'),
+  ackType: varchar('ack_type', { length: 20 }).notNull(),
+  acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+
 
 
 

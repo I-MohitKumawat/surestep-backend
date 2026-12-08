@@ -204,9 +204,12 @@ export class AuthoritativeSafetyService {
       [patientId],
     );
 
-    // Push notification to authorized external Care Circle recipients (best effort).
+    // Push & in-app notification dispatch to authorized external Care Circle recipients (best effort).
     let externalRecipientCount = 0;
-    let notificationsSent = 0;
+    let inAppNotificationsCreated = 0;
+    let pushTokensAttempted = 0;
+    let pushProviderAcceptedCount = 0;
+    let pushProviderAccepted = false;
     try {
       const patientRow = await pool.query('SELECT name FROM users WHERE id = $1', [patientId]);
       const patientName = patientRow.rows[0]?.name ?? 'Your patient';
@@ -216,12 +219,18 @@ export class AuthoritativeSafetyService {
         {
           title: '🆘 SOS — Immediate Response Required',
           body: `${patientName} has triggered an emergency SOS alert.`,
+          titleKey: 'notifications.sosTitle',
+          bodyKey: 'notifications.sosBody',
+          templateParams: { patientName },
           data: { type: 'SOS_MANUAL', patientId, alertId: alert.id },
         },
         'SOS_TRIGGERED',
       );
       externalRecipientCount = dispatch.recipientCount;
-      notificationsSent = dispatch.notificationsCreated;
+      inAppNotificationsCreated = dispatch.inAppNotificationsCreated ?? dispatch.notificationsCreated ?? 0;
+      pushTokensAttempted = dispatch.pushTokensAttempted ?? 0;
+      pushProviderAcceptedCount = dispatch.pushProviderAcceptedCount ?? 0;
+      pushProviderAccepted = Boolean(dispatch.pushProviderAccepted);
     } catch (err) {
       console.warn('[AuthoritativeSafetyService] SOS push failed:', err);
     }
@@ -244,13 +253,32 @@ export class AuthoritativeSafetyService {
       io.to(`patient:${patientId}`).emit('alert:updated', { alert: patientRoomAlert });
     } catch (_) {}
 
+    const deliveryStatus = pushProviderAccepted
+      ? 'push_provider_accepted'
+      : pushTokensAttempted > 0
+        ? 'push_dispatch_attempted'
+        : inAppNotificationsCreated > 0
+          ? 'in_app_created_only'
+          : 'incident_created_only';
+
     return {
       alert: patientRoomAlert,
       delivery: {
         circle_id: circleId,
+        incident_created: Boolean(alert?.id),
         external_recipient_count: externalRecipientCount,
-        notifications_sent: notificationsSent,
-        emergency_notified: notificationsSent > 0,
+        in_app_notifications_created: inAppNotificationsCreated,
+        push_dispatch_attempted: pushTokensAttempted > 0,
+        push_tokens_attempted: pushTokensAttempted,
+        push_provider_accepted_count: pushProviderAcceptedCount,
+        push_provider_accepted: pushProviderAccepted,
+        client_receipt_acknowledged_count: 0,
+        client_receipt_acknowledged: false,
+        opened_count: 0,
+        confirmed_delivery: false,
+        delivery_status: deliveryStatus,
+        notifications_sent: inAppNotificationsCreated,
+        emergency_notified: inAppNotificationsCreated > 0 || pushProviderAccepted,
       },
     };
   }
@@ -312,6 +340,9 @@ export class AuthoritativeSafetyService {
         {
           title: '⚠️ Safe Zone Breach',
           body: `${patientName} has left a safe zone${zoneName ? ` (${zoneName})` : ''}.`,
+          titleKey: 'notifications.zoneBreachTitle',
+          bodyKey: zoneName ? 'notifications.zoneBreachNamedBody' : 'notifications.zoneBreachBody',
+          templateParams: { patientName, ...(zoneName ? { zoneName } : {}) },
           data: { type: 'ZONE_BREACH', patientId, zoneId, alertId: alert.id },
         },
         'ZONE_EXIT',
@@ -459,6 +490,29 @@ export class AuthoritativeSafetyService {
           'Resolving a safety alert is strictly Circle Owner only in V1. Responders and non-Owner members cannot resolve alerts.',
           403
         );
+      }
+
+      // Even a Caregiver Circle Owner must be actively assigned to the Patient to resolve their incidents
+      if (resolverUser.role === 'CAREGIVER') {
+        const assignRes = await client.query(
+          `SELECT 1
+           FROM patient_assignments pa
+           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+           WHERE cr.circle_id = $1
+             AND cr.caregiver_id = $2
+             AND pa.patient_id = $3
+             AND pa.is_active = TRUE
+             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+           LIMIT 1`,
+          [alert.circle_id, resolverUser.id, alert.patient_id],
+        );
+        if (assignRes.rows.length === 0) {
+          throw new AppError(
+            'CAREGIVER_NOT_ASSIGNED',
+            'Caregiver Owners can only resolve incidents for Patients actively assigned to them',
+            403,
+          );
+        }
       }
 
       // Update alert to RESOLVED
@@ -631,6 +685,12 @@ export class AuthoritativeSafetyService {
           {
             title: 'Alert Resolved',
             body: `${resolverUser.name || 'The Circle Owner'} resolved the alert for ${patientName}.`,
+            titleKey: 'notifications.alertResolvedTitle',
+            bodyKey: 'notifications.alertResolvedBody',
+            templateParams: {
+              resolverName: resolverUser.name || 'Care Circle Owner',
+              patientName,
+            },
             data: { type: 'ALERT_RESOLVED', patientId: alert.patient_id, alertId },
           },
           'GENERAL',

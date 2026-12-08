@@ -17,6 +17,7 @@ import pool from '../../db/config';
 import { AppError } from '../errors/AppError';
 import { RelationshipType } from '../types';
 import { CanonicalPermissionName } from '../../modules/care-circles/care-circles.types';
+import { isValidUuid } from './validateUuid';
 
 export interface PatientAccessContext {
   authorized: boolean;
@@ -51,7 +52,7 @@ export async function resolvePatientAccessContext(
   actor: { id: string; role: string },
   db: any = pool,
 ): Promise<PatientAccessContext> {
-  if (!patientId || !actor?.id) {
+  if (!patientId || !actor?.id || !isValidUuid(patientId) || !isValidUuid(actor.id)) {
     return { authorized: false, circleId: null, relationshipTypes: [], isOwner: false, roleInCircle: null };
   }
 
@@ -66,8 +67,10 @@ export async function resolvePatientAccessContext(
   }
 
   if (actor.role === 'CAREGIVER') {
+    // Caregiver clinical access (including Caregiver Circle Owners) strictly requires
+    // an ACTIVE/NOTICE_PERIOD relationship AND an active assignment for this Patient.
     const cgRes = await db.query(
-      `SELECT cr.circle_id
+      `SELECT cr.circle_id, c.owner_id
        FROM patient_assignments pa
        JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
        JOIN care_circles c ON cr.circle_id = c.id
@@ -76,16 +79,18 @@ export async function resolvePatientAccessContext(
          AND pa.is_active = TRUE
          AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
          AND c.terminated_at IS NULL
+       ORDER BY (c.owner_id = $1) DESC, pa.assigned_at DESC NULLS LAST
        LIMIT 1`,
       [actor.id, patientId],
     );
     const hit = cgRes.rows[0];
+    const isOwner = Boolean(hit && hit.owner_id === actor.id);
     return {
       authorized: Boolean(hit),
       circleId: hit?.circle_id ?? null,
       relationshipTypes: hit ? ['CAREGIVER'] : [],
-      isOwner: false,
-      roleInCircle: hit ? 'CAREGIVER' : null,
+      isOwner,
+      roleInCircle: hit ? (isOwner ? 'OWNER' : 'CAREGIVER') : null,
     };
   }
 
@@ -125,6 +130,22 @@ export async function resolveCircleActorContext(
   userId: string,
   db: any = pool,
 ): Promise<CircleActorContext> {
+  if (!isValidUuid(circleId) || !isValidUuid(userId)) {
+    return {
+      found: false,
+      circle: null,
+      userId,
+      userGlobalRole: null,
+      isOwner: false,
+      memberId: null,
+      roleInCircle: null,
+      isPatientAssociated: false,
+      caregiverRelationshipStatus: null,
+      assignedPatientIds: [],
+      hasActiveMembership: false,
+    };
+  }
+
   const circleRes = await db.query(
     'SELECT id, owner_id, terminated_at FROM care_circles WHERE id = $1',
     [circleId],
@@ -198,11 +219,12 @@ export async function resolveCircleActorContext(
     hasActiveMembership = isPatientAssociated;
     roleInCircle = isPatientAssociated ? 'PATIENT' : null;
   } else if (user.role === 'CAREGIVER') {
+    const hasMemberRow = Boolean(member);
     const hasAssignedRel =
       (caregiverRelationshipStatus === 'ACTIVE' || caregiverRelationshipStatus === 'NOTICE_PERIOD') &&
       assignedPatientIds.length > 0;
-    hasActiveMembership = isOwner || hasAssignedRel;
-    roleInCircle = isOwner ? 'OWNER' : (hasAssignedRel ? 'CAREGIVER' : null);
+    hasActiveMembership = isOwner || hasMemberRow || hasAssignedRel;
+    roleInCircle = isOwner ? 'OWNER' : (hasActiveMembership ? (member?.role_in_circle || 'CAREGIVER') : null);
   } else {
     hasActiveMembership = isOwner || (Boolean(member) && member.role_in_circle !== 'CAREGIVER');
     roleInCircle = isOwner ? 'OWNER' : (hasActiveMembership ? member?.role_in_circle ?? 'MEMBER' : null);
@@ -339,9 +361,15 @@ export function requireCirclePermission(
         return next();
       }
 
-      // Legacy Caregiver Circle Owner retains owner handover/invite authority for non-routine
-      // Circle setup ONLY if not acting via caregiver delegation (and never self-assign/restore).
-      if (ctx.isOwner && ctx.userGlobalRole === 'CAREGIVER' && permissionName === 'Manage Member Permissions') {
+      // Caregiver Circle Owner has intrinsic administrative authority in their own Circle
+      // (invitations, membership, caregiver relationships, permission delegation, searching care),
+      // while routine & memory access still enforce patient agreement & assignment rules.
+      if (
+        ctx.isOwner &&
+        ctx.userGlobalRole === 'CAREGIVER' &&
+        permissionName !== 'Manage Routines' &&
+        permissionName !== 'Manage Patient Memories'
+      ) {
         (req as any).circle = ctx.circle;
         (req as any).roleInCircle = 'OWNER';
         (req as any).circleActorContext = ctx;
@@ -473,22 +501,39 @@ async function assertRoutineDefinitionAuthority(
   user: NonNullable<Request['user']>,
   patientId: string
 ): Promise<void> {
+  if (!isValidUuid(patientId)) {
+    throw new AppError('VALIDATION_ERROR', 'Invalid patient UUID format', 422);
+  }
+
   if (user.role === 'CAREGIVER') {
     const caregiverPermCheck = await pool.query(
-      `SELECT p.id
+      `SELECT 1
        FROM patient_circle_associations pca
        JOIN care_circles c ON pca.circle_id = c.id
        JOIN caregiver_relationships cr ON cr.circle_id = c.id AND cr.caregiver_id = $1
        JOIN patient_assignments pa ON pa.relationship_id = cr.id AND pa.patient_id = pca.patient_id
-       JOIN care_circle_members m ON m.circle_id = c.id AND m.user_id = $1
-       JOIN circle_permissions p ON p.member_id = m.id
+       LEFT JOIN patient_profiles pp ON pp.user_id = pca.patient_id
        WHERE pca.patient_id = $2
          AND c.terminated_at IS NULL
          AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
          AND pa.is_active = TRUE
-         AND p.permission_name = 'Manage Routines'
-         AND p.granted_by <> $1
-         AND p.patient_id = $2
+         AND (
+           EXISTS (
+             SELECT 1
+             FROM care_circle_members m
+             JOIN circle_permissions p ON p.member_id = m.id
+             WHERE m.circle_id = c.id
+               AND m.user_id = $1
+               AND p.permission_name = 'Manage Routines'
+               AND p.granted_by <> $1
+               AND p.patient_id = $2
+           )
+           OR (
+             c.owner_id = $1
+             AND COALESCE(pp.care_mode, CASE WHEN pp.onboarding_source = 'FAMILY' THEN 'ASSISTED' ELSE 'SELF' END) = 'ASSISTED'
+             AND COALESCE(pp.can_manage_own_routines, pp.onboarding_source <> 'FAMILY') = FALSE
+           )
+         )
        LIMIT 1`,
       [user.id, patientId]
     );
@@ -496,7 +541,7 @@ async function assertRoutineDefinitionAuthority(
     if (caregiverPermCheck.rows.length === 0) {
       throw new AppError(
         'CAREGIVER_ROUTINE_CRUD_FORBIDDEN',
-        'Caregiver lacks active Care Circle membership, patient assignment, and explicit "Manage Routines" permission for this patient',
+        'Caregiver lacks active assignment and Patient-agreed or delegated "Manage Routines" authority for this patient',
         403
       );
     }
@@ -718,10 +763,12 @@ export function requirePatientMemoryManagementAuthority(patientIdParam = 'patien
       if (!patientId || !user) {
         throw new AppError('UNAUTHORIZED', 'Authentication and Patient context required', 401);
       }
+      if (!isValidUuid(patientId)) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid patient UUID format', 422);
+      }
 
-      // Memory management is delegated Care Circle family authority;
-      // Patient and Caregiver accounts never hold memory management authority.
-      if (user.role === 'PATIENT' || user.role === 'CAREGIVER') {
+      // Patients never hold Care Circle administration permissions for memories.
+      if (user.role === 'PATIENT') {
         throw new AppError(
           'MEMORY_MANAGEMENT_FORBIDDEN',
           'Only Circle Owners or members holding "Manage Patient Memories" permission can manage memories',
@@ -741,7 +788,45 @@ export function requirePatientMemoryManagementAuthority(patientIdParam = 'patien
       if (circleRes.rows.length > 0) {
         const circle = circleRes.rows[0];
 
-        // 1. Circle Owner has intrinsic authority
+        if (user.role === 'CAREGIVER') {
+          // Non-owner Caregivers cannot manage memories; Caregiver Owners require BOTH
+          // active assignment AND explicit Patient-approved memory consent inside their owned Circle.
+          if (circle.owner_id === user.id) {
+            const cgMemCheck = await pool.query(
+              `SELECT 1
+               FROM patient_assignments pa
+               JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+               JOIN care_circles c ON cr.circle_id = c.id
+               JOIN patient_owner_care_agreements poca
+                 ON poca.circle_id = c.id
+                AND poca.patient_id = pa.patient_id
+                AND poca.caregiver_owner_id = $1
+               WHERE cr.circle_id = $2
+                 AND cr.caregiver_id = $1
+                 AND pa.patient_id = $3
+                 AND pa.is_active = TRUE
+                 AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+                 AND c.terminated_at IS NULL
+                 AND poca.status = 'ACCEPTED'
+                 AND poca.allow_memory_management = TRUE
+               LIMIT 1`,
+              [user.id, circle.id, patientId],
+            );
+            if (cgMemCheck.rows.length > 0) {
+              (req as any).circle = circle;
+              (req as any).roleInCircle = 'OWNER';
+              return next();
+            }
+          }
+
+          throw new AppError(
+            'MEMORY_MANAGEMENT_FORBIDDEN',
+            'Caregiver lacks active assignment and Patient-approved memory management consent in this Circle',
+            403
+          );
+        }
+
+        // 1. Family Circle Owner has intrinsic authority
         if (circle.owner_id === user.id) {
           (req as any).circle = circle;
           (req as any).roleInCircle = 'OWNER';

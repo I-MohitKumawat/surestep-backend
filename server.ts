@@ -134,7 +134,11 @@ io.on('connection', async (socket) => {
         console.log(`[WebSocket] User ${userId} (${userRole}) authorized and joined room patient:${patientId}`);
       } else {
         console.warn(`[WebSocket] User ${userId} (${userRole}) UNAUTHORIZED to join room patient:${patientId}`);
-        socket.emit('error:unauthorized', { message: 'Not authorized for this patient room', patientId });
+        socket.emit('error:unauthorized', {
+          code: 'UNAUTHORIZED',
+          message: 'Not authorized for this patient room',
+          patientId,
+        });
       }
     } catch (err) {
       console.error('[WebSocket] join:patient error:', err);
@@ -432,13 +436,19 @@ app.use('/uploads', authenticate, async (req, res, next) => {
 
 // ─── 404 Not Found Handler ───────────────────────────────────────────────────
 app.use((_req, res) => {
-  res.status(404).json({ success: false, error: 'Route not found' });
+  res.status(404).json({
+    success: false,
+    data: null,
+    error: { code: 'NOT_FOUND', message: 'Route not found' },
+  });
 });
 
 // ─── Global Error Handler ─────────────────────────────────────────────────────
 app.use(errorHandler);
 
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────
+let reminderFallbackTimer: NodeJS.Timeout | null = null;
+
 function setupGracefulShutdown() {
   let isShuttingDown = false;
 
@@ -446,6 +456,11 @@ function setupGracefulShutdown() {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`\n[Server] Received ${signal}. Starting graceful shutdown...`);
+
+    if (reminderFallbackTimer) {
+      clearInterval(reminderFallbackTimer);
+      reminderFallbackTimer = null;
+    }
 
     const forceTimer = setTimeout(() => {
       console.error('[Server] Graceful shutdown timed out. Forcing process exit.');
@@ -502,12 +517,31 @@ if (require.main === module) {
       console.error('[Startup] Migration runner error:', migErr?.message || migErr);
     }
 
-    // Start Bull background job queues (non-fatal if Redis unavailable in dev)
+    // Start Bull background job queues and verify durable PostgreSQL scheduler fallback
+    let bullActive = false;
     try {
       const { scheduleJobs } = await import('./jobs/queues');
       await scheduleJobs();
+      bullActive = true;
     } catch (err) {
-      console.warn('[Jobs] Could not start job queues (Redis may be offline in dev):', (err as Error).message);
+      console.warn('[Jobs] Could not start Redis/Bull job queues; PostgreSQL routine scheduler fallback remains active:', (err as Error).message);
+    }
+    process.env.SURESTEP_REDIS_BULL_ACTIVE = bullActive ? 'true' : 'false';
+
+    if (!bullActive) {
+      const runSafeSweep = async () => {
+        try {
+          const { runRoutineReminderSweep } = await import('./modules/notifications/routine-reminder.scheduler');
+          await runRoutineReminderSweep(new Date());
+        } catch (err: any) {
+          console.warn('[RoutineSchedulerFallback] Sweep error:', err?.message || err);
+        }
+      };
+      void runSafeSweep();
+      reminderFallbackTimer = setInterval(() => {
+        void runSafeSweep();
+      }, 60 * 1000);
+      reminderFallbackTimer.unref();
     }
   });
 }

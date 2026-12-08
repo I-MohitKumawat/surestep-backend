@@ -1,11 +1,22 @@
+export type ErrorParams = Record<string, string | number | boolean>;
+
 export class AppError extends Error {
   public readonly code: string;
   public readonly statusCode: number;
+  public readonly params?: ErrorParams;
+  public readonly details?: unknown[];
 
-  constructor(code: string, message: string, statusCode = 400) {
+  constructor(
+    code: string,
+    message: string,
+    statusCode = 400,
+    extra?: { params?: ErrorParams; details?: unknown[] },
+  ) {
     super(message);
     this.code = code;
     this.statusCode = statusCode;
+    this.params = extra?.params;
+    this.details = extra?.details;
     Object.setPrototypeOf(this, AppError.prototype);
   }
 
@@ -13,7 +24,12 @@ export class AppError extends Error {
     return {
       success: false,
       data: null,
-      error: { code: this.code, message: this.message },
+      error: {
+        code: this.code,
+        message: this.message,
+        ...(this.params ? { params: this.params } : {}),
+        ...(this.details ? { details: this.details } : {}),
+      },
     };
   }
 }

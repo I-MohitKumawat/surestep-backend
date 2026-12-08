@@ -46,6 +46,39 @@ export interface LocationObservationDTO {
 }
 
 export class AuthoritativeSafeZonesService {
+  private async assertCaregiverOwnerPatientsAssigned(
+    db: { query: (sql: string, params?: any[]) => Promise<any> },
+    circleId: string,
+    actorId: string,
+    patientIds: string[],
+  ): Promise<void> {
+    if (patientIds.length === 0) return;
+    const actorRes = await db.query('SELECT role FROM users WHERE id = $1', [actorId]);
+    if (actorRes.rows[0]?.role !== 'CAREGIVER') return;
+
+    for (const pid of patientIds) {
+      const assignCheck = await db.query(
+        `SELECT 1
+         FROM patient_assignments pa
+         JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+         WHERE cr.circle_id = $1
+           AND cr.caregiver_id = $2
+           AND pa.patient_id = $3
+           AND pa.is_active = TRUE
+           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+         LIMIT 1`,
+        [circleId, actorId, pid],
+      );
+      if (assignCheck.rows.length === 0) {
+        throw new AppError(
+          'CAREGIVER_NOT_ASSIGNED',
+          'Caregiver Owners can only manage Safe Zone monitoring for assigned Patients',
+          403,
+        );
+      }
+    }
+  }
+
   /**
    * 1. Create a Safe Zone for a Care Circle (Circle Owner only)
    */
@@ -98,6 +131,7 @@ export class AuthoritativeSafeZonesService {
       // 3. Attach monitored patients if specified
       const attachedPatients: string[] = [];
       if (dto.monitoredPatientIds && dto.monitoredPatientIds.length > 0) {
+        await this.assertCaregiverOwnerPatientsAssigned(client, circleId, actorId, dto.monitoredPatientIds);
         for (const patientId of dto.monitoredPatientIds) {
           // Verify patient belongs to this Circle
           const checkAssoc = await client.query(
@@ -158,6 +192,13 @@ export class AuthoritativeSafeZonesService {
         throw new AppError('NOT_FOUND', 'Safe Zone not found in this Care Circle', 404);
       }
 
+      const attachedRows = await client.query(
+        'SELECT patient_id FROM safe_zone_monitors WHERE safe_zone_id = $1',
+        [zoneId],
+      );
+      const attachedIds = attachedRows.rows.map((r: any) => r.patient_id).filter(Boolean);
+      await this.assertCaregiverOwnerPatientsAssigned(client, circleId, actorId, attachedIds);
+
       const name = dto.name !== undefined ? dto.name.trim() : zone.name;
       const lat = dto.centerLat !== undefined ? Number(dto.centerLat) : Number(zone.center_lat);
       const lng = dto.centerLng !== undefined ? Number(dto.centerLng) : Number(zone.center_lng);
@@ -209,6 +250,17 @@ export class AuthoritativeSafeZonesService {
       throw new AppError('OWNER_ONLY', 'Only the Circle Owner can delete Safe Zones in V1', 403);
     }
 
+    const attachedRows = await pool.query(
+      'SELECT patient_id FROM safe_zone_monitors WHERE safe_zone_id = $1',
+      [zoneId],
+    );
+    await this.assertCaregiverOwnerPatientsAssigned(
+      pool,
+      circleId,
+      actorId,
+      attachedRows.rows.map((r: any) => r.patient_id).filter(Boolean),
+    );
+
     const res = await pool.query(
       `UPDATE safe_zones SET is_active = FALSE, updated_at = NOW()
        WHERE id = $1 AND circle_id = $2
@@ -248,6 +300,7 @@ export class AuthoritativeSafeZonesService {
     if (!assocCheck.rows[0]) {
       throw new AppError('PATIENT_NOT_IN_CIRCLE', 'Target patient is not associated with this Care Circle', 400);
     }
+    await this.assertCaregiverOwnerPatientsAssigned(pool, circleId, actorId, [patientId]);
 
     const res = await pool.query(
       `INSERT INTO safe_zone_monitors (safe_zone_id, patient_id)
@@ -272,6 +325,7 @@ export class AuthoritativeSafeZonesService {
     if (circle.owner_id !== actorId) {
       throw new AppError('OWNER_ONLY', 'Only the Circle Owner can manage Safe Zone monitored patients', 403);
     }
+    await this.assertCaregiverOwnerPatientsAssigned(pool, circleId, actorId, [patientId]);
 
     const res = await pool.query(
       `DELETE FROM safe_zone_monitors
@@ -335,12 +389,23 @@ export class AuthoritativeSafeZonesService {
                   '[]'::json
                 ) as monitored_patients
          FROM safe_zones sz
-         JOIN safe_zone_monitors szm_req ON sz.id = szm_req.safe_zone_id
-           AND szm_req.patient_id IN (SELECT patient_id FROM assigned_patients)
+         JOIN care_circles c ON sz.circle_id = c.id AND c.terminated_at IS NULL
          LEFT JOIN safe_zone_monitors szm ON sz.id = szm.safe_zone_id
            AND szm.patient_id IN (SELECT patient_id FROM assigned_patients)
          LEFT JOIN users u ON szm.patient_id = u.id
          WHERE sz.circle_id = $1
+           AND (
+             EXISTS (
+               SELECT 1 FROM safe_zone_monitors szm_req
+               WHERE szm_req.safe_zone_id = sz.id
+                 AND szm_req.patient_id IN (SELECT patient_id FROM assigned_patients)
+             )
+             OR (
+               c.owner_id = $2
+               AND sz.created_by = $2
+               AND NOT EXISTS (SELECT 1 FROM safe_zone_monitors szm_any WHERE szm_any.safe_zone_id = sz.id)
+             )
+           )
          GROUP BY sz.id
          ORDER BY sz.created_at ASC`,
         [circleId, actor.id]

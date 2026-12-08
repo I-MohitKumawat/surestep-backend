@@ -50,6 +50,9 @@ const mockClient = {
       const isValidRetro = String(params[1] || '').startsWith('2026-12-07T03:45');
       return { rows: [{ completed_before_overdue: isValidRetro }] };
     }
+    if (sql.startsWith('SELECT category FROM routine_definitions WHERE id = $1')) {
+      return { rows: [{ category: params[0] === 'rtn-med' ? 'MEDICATION' : 'EXERCISE' }] };
+    }
     if (sql.startsWith("UPDATE routine_occurrences SET status = 'COMPLETED'")) {
       return {
         rows: [

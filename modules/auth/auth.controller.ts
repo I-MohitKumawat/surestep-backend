@@ -52,6 +52,7 @@ export async function provision(req: Request, res: Response): Promise<void> {
     role: body.role,
     phone: verifiedPhone,
     preferred_language: body.preferred_language,
+    app_locale: body.app_locale,
   });
 
   created(res, { user });

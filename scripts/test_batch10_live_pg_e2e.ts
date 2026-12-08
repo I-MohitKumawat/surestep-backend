@@ -440,8 +440,12 @@ async function main() {
     const ulCheck = await pool.query('SELECT user_id FROM user_locations WHERE user_id = $1', [fOwner.id]);
     assert.equal(ulCheck.rows.length, 0, 'Unconsented family location must never write user_locations');
 
+    const cgConsentEnable = await reqJson(apiBase, 'PATCH', '/location/member/consent', tokCgAssigned, {
+      sharing_enabled: true,
+    });
+    assert.equal(cgConsentEnable.status, 200);
     const consentedCgPing = await reqJson(apiBase, 'POST', '/location/ping', tokCgAssigned, {
-      lat: 12.97, lng: 77.59, recorded_at: new Date().toISOString(), consent_granted: true,
+      lat: 12.97, lng: 77.59, accuracy_m: 12, recorded_at: new Date().toISOString(), consent_granted: true,
     });
     assert.equal(consentedCgPing.status, 201);
 

@@ -82,6 +82,11 @@ export async function canRequesterViewUserPhoto(
              (u_req.role <> 'CAREGIVER' AND (c.owner_id = $1 OR m_req.id IS NOT NULL OR p_req.id IS NOT NULL))
              OR (
                u_req.role = 'CAREGIVER'
+               AND u_own.role <> 'PATIENT'
+               AND (c.owner_id = $1 OR m_req.id IS NOT NULL)
+             )
+             OR (
+               u_req.role = 'CAREGIVER'
                AND cr_req.id IS NOT NULL
                AND EXISTS (
                  SELECT 1 FROM patient_assignments pa_r
@@ -91,6 +96,11 @@ export async function canRequesterViewUserPhoto(
            )
            AND (
              (u_own.role <> 'CAREGIVER' AND (c.owner_id = $2 OR m_own.id IS NOT NULL OR p_own.id IS NOT NULL))
+             OR (
+               u_own.role = 'CAREGIVER'
+               AND u_req.role <> 'PATIENT'
+               AND (c.owner_id = $2 OR m_own.id IS NOT NULL)
+             )
              OR (
                u_own.role = 'CAREGIVER'
                AND cr_own.id IS NOT NULL

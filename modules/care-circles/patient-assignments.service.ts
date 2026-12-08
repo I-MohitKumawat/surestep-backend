@@ -11,6 +11,7 @@
 
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { isValidUuid } from '../../shared/middleware/validateUuid';
 import { emitRelationshipAccessChange, syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 
 export class PatientAssignmentsService {
@@ -28,6 +29,9 @@ export class PatientAssignmentsService {
     actorId: string,
     expectedCircleId?: string,
   ) {
+    if (!isValidUuid(relationshipId) || !isValidUuid(patientId)) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid UUID format', 422);
+    }
     // 1. Fetch relationship with Circle info
     const relRes = await pool.query(
       `SELECT cr.*, c.owner_id, c.terminated_at as circle_terminated_at
@@ -41,8 +45,35 @@ export class PatientAssignmentsService {
       throw new AppError('RELATIONSHIP_NOT_FOUND', 'Caregiver relationship not found or circle terminated', 404);
     }
 
-    // 2. Authorize actor
+    // 2. Authorize actor (Circle Owner or Family delegate with Manage Caregiver Relationships)
     await this.assertCanManageCaregivers(rel.circle_id, actorId, rel.owner_id);
+
+    // 2b. Prevent unrestricted self-assignment by a Caregiver Circle Owner:
+    // Assigning the Caregiver Owner themselves requires explicit Patient agreement
+    // (accepted patient_owner_care_agreements OR accepted Care Request for this patient).
+    if (actorId === rel.caregiver_id) {
+      const agreementRes = await pool.query(
+        `SELECT 1 FROM patient_owner_care_agreements
+         WHERE circle_id = $1
+           AND patient_id = $2
+           AND caregiver_owner_id = $3
+           AND status = 'ACCEPTED'
+         UNION ALL
+         SELECT 1 FROM care_requests
+         WHERE patient_id = $2
+           AND caregiver_id = $3
+           AND status = 'ACCEPTED'
+         LIMIT 1`,
+        [rel.circle_id, patientId, rel.caregiver_id],
+      );
+      if (agreementRes.rows.length === 0) {
+        throw new AppError(
+          'SELF_ASSIGNMENT_REQUIRES_PATIENT_AGREEMENT',
+          'Explicit Patient agreement is required before a Caregiver Owner can be assigned to this Patient',
+          403,
+        );
+      }
+    }
 
     // 3. Verify relationship status is ACTIVE or NOTICE_PERIOD
     if (rel.status !== 'ACTIVE' && rel.status !== 'NOTICE_PERIOD') {
@@ -89,6 +120,26 @@ export class PatientAssignmentsService {
       },
       rel.circle_id,
     );
+    try {
+      const { createInAppNotification } = await import('../notifications/notification.service');
+      await createInAppNotification({
+        userId: rel.caregiver_id,
+        patientId,
+        notificationType: 'ASSIGNMENT_ADDED',
+        priority: 'MEDIUM',
+        titleKey: 'notifications.assignmentAddedTitle',
+        bodyKey: 'notifications.assignmentAddedBody',
+        templateParams: {},
+        title: 'New Patient Assignment',
+        body: 'You have been assigned to support a patient in your Care Circle.',
+        payload: {
+          circleId: rel.circle_id,
+          patientId,
+          relationshipId,
+          route_hint: 'care_circle',
+        },
+      });
+    } catch (_) {}
     return assignRes.rows[0];
   }
 
@@ -140,6 +191,25 @@ export class PatientAssignmentsService {
       },
       rel.circle_id,
     );
+    // Generic notification only — never include revoked patient details.
+    try {
+      const { createInAppNotification } = await import('../notifications/notification.service');
+      await createInAppNotification({
+        userId: rel.caregiver_id,
+        notificationType: 'ASSIGNMENT_REVOKED',
+        priority: 'MEDIUM',
+        titleKey: 'notifications.assignmentUpdatedTitle',
+        bodyKey: 'notifications.assignmentUpdatedBody',
+        templateParams: {},
+        title: 'Care Assignment Updated',
+        body: 'Your Care Circle assignment status changed. Open SureStep to view your active assignments.',
+        payload: {
+          circleId: rel.circle_id,
+          relationshipId,
+          route_hint: 'care_circle',
+        },
+      });
+    } catch (_) {}
     return updateRes.rows[0];
   }
 
@@ -188,16 +258,24 @@ export class PatientAssignmentsService {
   private async assertCanManageCaregivers(circleId: string, actorId: string, ownerId: string) {
     const actorRes = await pool.query('SELECT role, is_active FROM users WHERE id = $1', [actorId]);
     const actor = actorRes.rows[0];
-    if (!actor || !actor.is_active || actor.role === 'CAREGIVER' || actor.role === 'PATIENT') {
+    if (!actor || !actor.is_active || actor.role === 'PATIENT') {
       throw new AppError(
         'FORBIDDEN',
-        'Caregivers and Patients cannot manage patient assignments',
+        'Patients cannot manage patient assignments',
         403
       );
     }
 
     if (actorId === ownerId) {
-      return;
+      return; // Intrinsic Circle Owner authority (Family or Caregiver Owner)
+    }
+
+    if (actor.role === 'CAREGIVER') {
+      throw new AppError(
+        'FORBIDDEN',
+        'Non-owner Caregivers cannot manage patient assignments',
+        403
+      );
     }
 
     const permRes = await pool.query(

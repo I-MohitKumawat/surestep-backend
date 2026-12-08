@@ -482,29 +482,73 @@ export class PermissionsService {
     const userRes = await pool.query('SELECT role FROM users WHERE id = $1', [userId]);
     const userRole = userRes.rows[0]?.role;
 
-    // Owner has intrinsic authority, except a Caregiver Owner never gains
-    // 'Manage Routines' without an explicit delegated permission row.
-    if (circle.owner_id === userId && !(permissionName === 'Manage Routines' && userRole === 'CAREGIVER')) {
-      return true;
+    // Owner has intrinsic authority for administrative operations in their Circle.
+    // Caregiver Owners never obtain unrestricted clinical/routine/memory authority by ownership alone.
+    if (circle.owner_id === userId) {
+      if (userRole !== 'CAREGIVER') {
+        return true;
+      }
+      if (permissionName !== 'Manage Routines' && permissionName !== 'Manage Patient Memories') {
+        return true;
+      }
+      if (permissionName === 'Manage Patient Memories') {
+        if (!patientId) return false;
+        const memConsentRes = await pool.query(
+          `SELECT 1
+           FROM patient_assignments pa
+           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
+           JOIN patient_owner_care_agreements poca
+             ON poca.circle_id = cr.circle_id
+            AND poca.patient_id = pa.patient_id
+            AND poca.caregiver_owner_id = $2
+           WHERE cr.circle_id = $1
+             AND cr.caregiver_id = $2
+             AND pa.patient_id = $3
+             AND pa.is_active = TRUE
+             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+             AND poca.status = 'ACCEPTED'
+             AND poca.allow_memory_management = TRUE
+           LIMIT 1`,
+          [circleId, userId, patientId]
+        );
+        return memConsentRes.rows.length > 0;
+      }
     }
 
-    // Caregiver routine management is strictly patient-scoped and non-self-granted.
+    // Caregiver routine management requires active assignment plus either:
+    // (a) explicit non-self 'Manage Routines' grant scoped to patientId, OR
+    // (b) Caregiver Owner with Patient-agreed ASSISTED routine management (can_manage_own_routines = FALSE).
     if (userRole === 'CAREGIVER') {
       if (permissionName !== 'Manage Routines' || !patientId) {
         return false;
       }
       const cgPermRes = await pool.query(
-        `SELECT p.id
-         FROM circle_permissions p
-         JOIN care_circle_members m ON p.member_id = m.id
-         JOIN caregiver_relationships cr ON cr.circle_id = m.circle_id AND cr.caregiver_id = m.user_id
+        `SELECT 1
+         FROM caregiver_relationships cr
          JOIN patient_assignments pa ON pa.relationship_id = cr.id AND pa.patient_id = $3
-         WHERE m.circle_id = $1 AND m.user_id = $2
-           AND p.permission_name = 'Manage Routines'
-           AND p.patient_id = $3
-           AND p.granted_by <> $2
+         JOIN care_circles c ON c.id = cr.circle_id
+         LEFT JOIN patient_profiles pp ON pp.user_id = $3
+         WHERE cr.circle_id = $1
+           AND cr.caregiver_id = $2
            AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
            AND pa.is_active = TRUE
+           AND c.terminated_at IS NULL
+           AND (
+             EXISTS (
+               SELECT 1 FROM circle_permissions p
+               JOIN care_circle_members m ON p.member_id = m.id
+               WHERE m.circle_id = $1
+                 AND m.user_id = $2
+                 AND p.permission_name = 'Manage Routines'
+                 AND p.patient_id = $3
+                 AND p.granted_by <> $2
+             )
+             OR (
+               c.owner_id = $2
+               AND COALESCE(pp.care_mode, CASE WHEN pp.onboarding_source = 'FAMILY' THEN 'ASSISTED' ELSE 'SELF' END) = 'ASSISTED'
+               AND COALESCE(pp.can_manage_own_routines, pp.onboarding_source <> 'FAMILY') = FALSE
+             )
+           )
          LIMIT 1`,
         [circleId, userId, patientId]
       );
@@ -829,6 +873,23 @@ export class PermissionsService {
   private async notifyPermissionsChanged(circleId: string, memberId: string, userId: string) {
     try {
       await syncUserSocketRooms(userId);
+      const { createInAppNotification } = await import('../notifications/notification.service');
+      await createInAppNotification({
+        userId,
+        notificationType: 'PERMISSION_UPDATED',
+        priority: 'MEDIUM',
+        titleKey: 'notifications.permissionsUpdatedTitle',
+        bodyKey: 'notifications.permissionsUpdatedBody',
+        templateParams: {},
+        title: 'Care Circle Permissions Updated',
+        body: 'Your Care Circle permission settings were updated. Open SureStep to review your access.',
+        payload: {
+          circleId,
+          memberId,
+          route_hint: 'care_circle',
+        },
+      }).catch(() => {});
+
       const { io } = await import('../../server');
       io.to(`circle:${circleId}`).emit('circle:permissions_changed', {
         circleId,

@@ -330,6 +330,9 @@ export async function createCareRequest(
       userId: input.caregiverId,
       notificationType: 'CARE_REQUEST_SUBMITTED',
       priority: 'HIGH',
+      titleKey: 'notifications.careRequestReceivedTitle',
+      bodyKey: 'notifications.careRequestReceivedBody',
+      templateParams: { requesterName: user.name, patientFirstName },
       title: 'New Care Request Received',
       body: `${user.name} has submitted a care inquiry for ${patientFirstName}.`,
       payload: {
@@ -723,6 +726,9 @@ export async function acceptCareRequest(
       userId: updatedReqRow.requester_id,
       notificationType: 'CARE_REQUEST_ACCEPTED',
       priority: 'HIGH',
+      titleKey: 'notifications.careRequestAcceptedTitle',
+      bodyKey: 'notifications.careRequestAcceptedBody',
+      templateParams: { caregiverName: caregiverUser.name },
       title: 'Care Request Accepted',
       body: `${caregiverUser.name} has accepted your care proposal and expressed interest! Confirm in Care Circle to proceed.`,
       payload: {
@@ -737,6 +743,9 @@ export async function acceptCareRequest(
         userId: updatedReqRow.patient_id,
         notificationType: 'CARE_REQUEST_ACCEPTED',
         priority: 'HIGH',
+        titleKey: 'notifications.careRequestInterestedTitle',
+        bodyKey: 'notifications.careRequestInterestedBody',
+        templateParams: { caregiverName: caregiverUser.name },
         title: 'Caregiver Interested',
         body: `${caregiverUser.name} has expressed interest in your care request.`,
         payload: {
@@ -831,6 +840,9 @@ export async function declineCareRequest(
       userId: updatedReqRow.requester_id,
       notificationType: 'CARE_REQUEST_DECLINED',
       priority: 'MEDIUM',
+      titleKey: 'notifications.careRequestDeclinedTitle',
+      bodyKey: 'notifications.careRequestDeclinedBody',
+      templateParams: { caregiverName: caregiverUser.name },
       title: 'Care Request Declined',
       body: `${caregiverUser.name} was unable to accept your care proposal.`,
       payload: {
@@ -926,6 +938,9 @@ export async function withdrawCareRequest(
       userId: updatedReqRow.caregiver_id,
       notificationType: 'CARE_REQUEST_WITHDRAWN',
       priority: 'LOW',
+      titleKey: 'notifications.careRequestWithdrawnTitle',
+      bodyKey: 'notifications.careRequestWithdrawnBody',
+      templateParams: { patientFirstName: ptFirstName },
       title: 'Care Request Withdrawn',
       body: `The care proposal for ${ptFirstName} has been withdrawn by the requester.`,
       payload: {
@@ -971,6 +986,9 @@ export async function sweepExpiredCareRequests(): Promise<number> {
         userId: req.requester_id,
         notificationType: 'CARE_REQUEST_EXPIRED',
         priority: 'LOW',
+        titleKey: 'notifications.careRequestExpiredTitle',
+        bodyKey: 'notifications.careRequestExpiredBody',
+        templateParams: {},
         title: 'Care Request Expired',
         body: 'A submitted care inquiry has expired without a response.',
         payload: {

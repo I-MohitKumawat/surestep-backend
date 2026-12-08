@@ -182,6 +182,11 @@ async function mockQuery(sqlRaw: string, params: any[] = []): Promise<{ rows: an
     return { rows: state.definitions.filter((d) => d.patient_id === params[0] && d.is_active) };
   }
 
+  if (sql.startsWith('SELECT category FROM routine_definitions WHERE id = $1')) {
+    const def = state.definitions.find((d) => d.id === params[0]);
+    return { rows: def ? [{ category: def.category }] : [] };
+  }
+
   if (sql.includes('FROM generate_series(')) {
     return { rows: [{ scheduled_date: TODAY_IST, dow: new Date().getDay() }] };
   }

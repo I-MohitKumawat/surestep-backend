@@ -73,14 +73,19 @@ async function resolveAuthorizedRooms(userId: string): Promise<ResolvedAccess> {
     );
     circleIds = circleRes.rows.map((row: any) => row.id);
   } else if (user.role === 'CAREGIVER') {
-    // Caregivers only remain subscribed to circles where they hold an ACTIVE/NOTICE_PERIOD
-    // relationship with at least one active patient assignment (or legacy ownership).
+    // Joined Caregivers & Caregiver Owners receive Circle-level events (`circle:<id>`) for
+    // membership, invitations, and relationships they belong to, while `patient:<id>` rooms
+    // remain strictly gated by active patient assignments above.
     const circleRes = await pool.query(
       `SELECT DISTINCT c.id
        FROM care_circles c
        WHERE c.terminated_at IS NULL
          AND (
            c.owner_id = $1
+           OR EXISTS (
+             SELECT 1 FROM care_circle_members m
+             WHERE m.circle_id = c.id AND m.user_id = $1
+           )
            OR EXISTS (
              SELECT 1
              FROM caregiver_relationships cr

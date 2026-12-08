@@ -10,15 +10,16 @@
 import crypto from 'crypto';
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
+import { isValidUuid } from '../../shared/middleware/validateUuid';
 import { syncUserSocketRooms } from '../../shared/realtime/socketRooms';
 import { ReviewJoinRequestDTO, SubmitJoinCapabilitiesDTO } from './care-circles.types';
 
 function resolveJoinCapabilityChoices(
   applicantRole: string,
   capabilities?: SubmitJoinCapabilitiesDTO,
-): { manageOwnRoutines: boolean | null; findCaregivers: boolean | null } {
+): { manageOwnRoutines: boolean | null; findCaregivers: boolean | null; ownerCareConsent: boolean | null } {
   if (applicantRole !== 'PATIENT') {
-    return { manageOwnRoutines: null, findCaregivers: null };
+    return { manageOwnRoutines: null, findCaregivers: null, ownerCareConsent: null };
   }
 
   const manage = capabilities?.manageOwnRoutines ?? capabilities?.can_manage_own_routines;
@@ -30,7 +31,13 @@ function resolveJoinCapabilityChoices(
       400,
     );
   }
-  return { manageOwnRoutines: manage, findCaregivers: find };
+  const rawOwnerConsent =
+    capabilities?.approveOwnerCareAssignment ?? capabilities?.requested_owner_care_assignment;
+  return {
+    manageOwnRoutines: manage,
+    findCaregivers: find,
+    ownerCareConsent: typeof rawOwnerConsent === 'boolean' ? rawOwnerConsent : null,
+  };
 }
 
 export class InvitationsService {
@@ -169,7 +176,7 @@ export class InvitationsService {
     }
 
     const res = await pool.query(
-      `SELECT i.*, c.name as circle_name, u.name as owner_name, c.terminated_at
+      `SELECT i.*, c.name as circle_name, u.name as owner_name, u.role as owner_role, c.terminated_at
        FROM circle_invitations i
        JOIN care_circles c ON i.circle_id = c.id
        JOIN users u ON c.owner_id = u.id
@@ -197,6 +204,7 @@ export class InvitationsService {
       circleId: inv.circle_id,
       circleName: inv.circle_name,
       ownerName: inv.owner_name,
+      ownerRole: inv.owner_role,
       expiresAt: inv.expires_at,
       status: inv.status,
     };
@@ -222,7 +230,7 @@ export class InvitationsService {
       throw new AppError('USER_NOT_FOUND', 'Active user not found', 404);
     }
 
-    const { manageOwnRoutines, findCaregivers } = resolveJoinCapabilityChoices(
+    const { manageOwnRoutines, findCaregivers, ownerCareConsent } = resolveJoinCapabilityChoices(
       user.role,
       capabilities,
     );
@@ -230,26 +238,47 @@ export class InvitationsService {
     // 2. Validate invitation
     const invitation = await this.getInvitationByCode(code);
 
-    // 3. Check single active Circle invariant (user cannot already belong to an active circle)
-    const existingMembership = await pool.query(
-      `SELECT id FROM care_circles WHERE owner_id = $1 AND terminated_at IS NULL
+    // 3. Check membership invariants:
+    //    - Already an active member/owner/patient of THIS target circle -> conflict
+    //    - FAMILY / PATIENT users are restricted to 1 active Care Circle
+    //    - CAREGIVER users may belong to and own multiple Care Circles
+    const sameCircleMember = await pool.query(
+      `SELECT id FROM care_circles WHERE id = $2 AND owner_id = $1 AND terminated_at IS NULL
        UNION
-       SELECT m.id FROM care_circle_members m
-       JOIN care_circles c ON m.circle_id = c.id
-       WHERE m.user_id = $1 AND c.terminated_at IS NULL
+       SELECT id FROM care_circle_members WHERE circle_id = $2 AND user_id = $1
        UNION
-       SELECT pca.id FROM patient_circle_associations pca
-       JOIN care_circles c ON pca.circle_id = c.id
-       WHERE pca.patient_id = $1 AND c.terminated_at IS NULL`,
-      [applicantUserId]
+       SELECT id FROM patient_circle_associations WHERE circle_id = $2 AND patient_id = $1`,
+      [applicantUserId, invitation.circleId]
     );
-
-    if (existingMembership.rows.length > 0) {
+    if (sameCircleMember.rows.length > 0) {
       throw new AppError(
-        'ALREADY_IN_ACTIVE_CIRCLE',
-        'User already belongs to an active Care Circle. V1 permits participation in only one active Circle.',
+        'ALREADY_MEMBER_OF_CIRCLE',
+        'You already belong to this Care Circle',
         409
       );
+    }
+
+    if (user.role !== 'CAREGIVER') {
+      const existingMembership = await pool.query(
+        `SELECT id FROM care_circles WHERE owner_id = $1 AND terminated_at IS NULL
+         UNION
+         SELECT m.id FROM care_circle_members m
+         JOIN care_circles c ON m.circle_id = c.id
+         WHERE m.user_id = $1 AND c.terminated_at IS NULL
+         UNION
+         SELECT pca.id FROM patient_circle_associations pca
+         JOIN care_circles c ON pca.circle_id = c.id
+         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL`,
+        [applicantUserId]
+      );
+
+      if (existingMembership.rows.length > 0) {
+        throw new AppError(
+          'ALREADY_IN_ACTIVE_CIRCLE',
+          'User already belongs to an active Care Circle.',
+          409
+        );
+      }
     }
 
     // 4. Check if already has a pending request for this circle
@@ -282,9 +311,9 @@ export class InvitationsService {
       const requestRes = await client.query(
         `INSERT INTO circle_join_requests (
            circle_id, user_id, invitation_id, status,
-           requested_manage_own_routines, requested_find_caregivers
+           requested_manage_own_routines, requested_find_caregivers, requested_owner_care_assignment
          )
-         VALUES ($1, $2, $3, 'PENDING', $4, $5)
+         VALUES ($1, $2, $3, 'PENDING', $4, $5, $6)
          RETURNING *`,
         [
           invitation.circleId,
@@ -292,6 +321,7 @@ export class InvitationsService {
           invitation.id,
           manageOwnRoutines,
           findCaregivers,
+          invitation.ownerRole === 'CAREGIVER' ? ownerCareConsent : null,
         ]
       );
 
@@ -382,13 +412,17 @@ export class InvitationsService {
     if (decision !== 'ACCEPTED' && decision !== 'REJECTED') {
       throw new AppError('INVALID_DECISION', 'Decision must be ACCEPTED or REJECTED', 400);
     }
+    if (!isValidUuid(requestId) || (expectedCircleId !== undefined && !isValidUuid(expectedCircleId))) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid UUID parameter format', 422);
+    }
 
     // 1. Fetch join request
     const reqRes = await pool.query(
-      `SELECT jr.*, c.owner_id, c.terminated_at, u.role as applicant_role
+      `SELECT jr.*, c.owner_id, c.terminated_at, u.role as applicant_role, u_own.role as owner_role
        FROM circle_join_requests jr
        JOIN care_circles c ON jr.circle_id = c.id
        JOIN users u ON jr.user_id = u.id
+       JOIN users u_own ON c.owner_id = u_own.id
        WHERE jr.id = $1`,
       [requestId]
     );
@@ -428,22 +462,24 @@ export class InvitationsService {
         return { request: rejectedRes.rows[0], membership: null, association: null };
       }
 
-      const otherMembership = await client.query(
-        `SELECT m.id FROM care_circle_members m
-         JOIN care_circles c ON m.circle_id = c.id
-         WHERE m.user_id = $1 AND c.terminated_at IS NULL AND m.circle_id <> $2
-         UNION
-         SELECT pca.id FROM patient_circle_associations pca
-         JOIN care_circles c ON pca.circle_id = c.id
-         WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND pca.circle_id <> $2`,
-        [joinReq.user_id, joinReq.circle_id]
-      );
-      if (otherMembership.rows.length > 0) {
-        throw new AppError(
-          'ALREADY_IN_ACTIVE_CIRCLE',
-          'Applicant already belongs to another active Care Circle and cannot be accepted into this one.',
-          409
+      if (joinReq.applicant_role !== 'CAREGIVER') {
+        const otherMembership = await client.query(
+          `SELECT m.id FROM care_circle_members m
+           JOIN care_circles c ON m.circle_id = c.id
+           WHERE m.user_id = $1 AND c.terminated_at IS NULL AND m.circle_id <> $2
+           UNION
+           SELECT pca.id FROM patient_circle_associations pca
+           JOIN care_circles c ON pca.circle_id = c.id
+           WHERE pca.patient_id = $1 AND c.terminated_at IS NULL AND pca.circle_id <> $2`,
+          [joinReq.user_id, joinReq.circle_id]
         );
+        if (otherMembership.rows.length > 0) {
+          throw new AppError(
+            'ALREADY_IN_ACTIVE_CIRCLE',
+            'Applicant already belongs to another active Care Circle and cannot be accepted into this one.',
+            409
+          );
+        }
       }
 
       // Patient consent is captured by the pending request; acceptance atomically records the
@@ -517,6 +553,22 @@ export class InvitationsService {
           ],
         );
 
+        if (joinReq.owner_role === 'CAREGIVER' && joinReq.requested_owner_care_assignment === true) {
+          await client.query(
+            `UPDATE patient_owner_care_agreements
+             SET status = 'REVOKED', revoked_at = NOW(), updated_at = NOW()
+             WHERE circle_id = $1 AND patient_id = $2 AND caregiver_owner_id = $3 AND status = 'ACCEPTED'`,
+            [joinReq.circle_id, joinReq.user_id, joinReq.owner_id],
+          );
+          await client.query(
+            `INSERT INTO patient_owner_care_agreements (
+               circle_id, patient_id, caregiver_owner_id, requested_by, initiator_role,
+               status, allow_memory_management, reason, responded_by, responded_at
+             ) VALUES ($1, $2, $3, $2, 'PATIENT', 'ACCEPTED', FALSE, 'Patient approved Caregiver Owner assignment on Circle join', $2, NOW())`,
+            [joinReq.circle_id, joinReq.user_id, joinReq.owner_id],
+          );
+        }
+
         appliedCapabilities = {
           careMode: 'ASSISTED',
           canManageOwnRoutines: nextManageRoutines,
@@ -571,8 +623,15 @@ export class InvitationsService {
         association,
         capabilities: appliedCapabilities,
       };
-    } catch (err) {
+    } catch (err: any) {
       await client.query('ROLLBACK');
+      if (err?.code === '23505') {
+        throw new AppError(
+          'ALREADY_IN_ACTIVE_CIRCLE',
+          'Applicant already belongs to another active Care Circle and cannot be accepted into this one.',
+          409
+        );
+      }
       throw err;
     } finally {
       client.release();
@@ -580,7 +639,7 @@ export class InvitationsService {
   }
 
   /**
-   * Helper: Assert actor is Circle Owner OR holds 'Manage Member Permissions'.
+   * Helper: Assert actor is Circle Owner OR FAMILY member holding 'Manage Member Permissions'.
    */
   private async assertCanManageMembers(circleId: string, actorId: string, ownerId: string) {
     if (actorId === ownerId) {
@@ -590,7 +649,12 @@ export class InvitationsService {
     const permRes = await pool.query(
       `SELECT p.id FROM circle_permissions p
        JOIN care_circle_members m ON p.member_id = m.id
-       WHERE m.circle_id = $1 AND m.user_id = $2 AND p.permission_name = 'Manage Member Permissions'`,
+       JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = $1
+         AND m.user_id = $2
+         AND u.role = 'FAMILY'
+         AND m.role_in_circle <> 'CAREGIVER'
+         AND p.permission_name = 'Manage Member Permissions'`,
       [circleId, actorId]
     );
 
@@ -630,10 +694,16 @@ export class InvitationsService {
       for (const reviewer of reviewerRes.rows) {
         await createInAppNotification({
           userId: reviewer.id,
+          titleKey: 'notifications.joinRequestCreatedTitle',
+          bodyKey: 'notifications.joinRequestCreatedBody',
+          templateParams: {
+            applicantName,
+            circleName: circle?.name || 'Care Circle',
+          },
           title: 'Care Circle join request',
           body: `${applicantName} requested to join ${circle?.name || 'your Care Circle'} as a ${roleLabel}.`,
-          notificationType: 'GENERAL',
-          payload: { route: 'CareCircleManageScreen', params: { circleId } },
+          notificationType: 'CARE_CIRCLE_JOIN_REQUEST',
+          payload: { circleId, route: 'CareCircleManageScreen', params: { circleId }, route_hint: 'care_circle' },
         });
       }
 
@@ -658,13 +728,22 @@ export class InvitationsService {
       const circleName = circleRes.rows[0]?.name || 'the Care Circle';
       await createInAppNotification({
         userId: applicantUserId,
+        titleKey:
+          decision === 'ACCEPTED'
+            ? 'notifications.joinRequestAcceptedTitle'
+            : 'notifications.joinRequestDeclinedTitle',
+        bodyKey:
+          decision === 'ACCEPTED'
+            ? 'notifications.joinRequestAcceptedBody'
+            : 'notifications.joinRequestDeclinedBody',
+        templateParams: { circleName },
         title: decision === 'ACCEPTED' ? 'Join request accepted' : 'Join request declined',
         body:
           decision === 'ACCEPTED'
             ? `You are now a member of ${circleName}.`
             : `Your request to join ${circleName} was declined.`,
-        notificationType: 'GENERAL',
-        payload: { circleId, decision },
+        notificationType: 'CARE_CIRCLE_JOIN_REVIEWED',
+        payload: { circleId, decision, route_hint: 'care_circle' },
       });
 
       try {

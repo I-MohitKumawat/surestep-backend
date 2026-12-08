@@ -12,6 +12,7 @@ export const ProvisionSchema = z.object({
   role: z.enum(['PATIENT', 'CAREGIVER', 'FAMILY']).optional(),
   phone: z.string().regex(/^\+[1-9]\d{7,14}$/, 'Phone must be in E.164 format').optional(),
   preferred_language: PreferredLanguageSchema.optional().default('en'),
+  app_locale: PreferredLanguageSchema.optional(),
 });
 
 /**

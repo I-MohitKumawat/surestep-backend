@@ -1,7 +1,7 @@
 import pool from '../../db/config';
 import { adminAuth } from '../../config/firebase';
 import { AppError } from '../../shared/errors/AppError';
-import { resolvePreferredLanguage } from '../../shared/constants/languages';
+import { resolveAppLocale, resolvePreferredLanguage } from '../../shared/constants/languages';
 import {
   CAPABILITY_ALIASES,
   SHIFT_ALIASES,
@@ -191,6 +191,7 @@ export async function getMe(userId: string): Promise<UserMeResult> {
     user: {
       ...user,
       preferred_language: resolvePreferredLanguage(user.preferred_language),
+      app_locale: resolveAppLocale((user as any).app_locale),
     },
     activeRole,
     careContext: {
@@ -209,6 +210,7 @@ export async function getMe(userId: string): Promise<UserMeResult> {
       },
       preferences: {
         suppressEarlyRoutineConfirmation: Boolean((user as any).suppress_early_routine_confirmation),
+        appLocale: resolveAppLocale((user as any).app_locale),
       },
     },
   };
@@ -219,6 +221,7 @@ export async function updateMe(
   data: {
     name?: string;
     preferred_language?: string;
+    app_locale?: string;
     city?: string;
     date_of_birth?: string;
     gender?: string;
@@ -232,6 +235,7 @@ export async function updateMe(
 
   if (data.name !== undefined)               { fields.push(`name = $${i++}`);               values.push(data.name); }
   if (data.preferred_language !== undefined) { fields.push(`preferred_language = $${i++}`); values.push(data.preferred_language); }
+  if (data.app_locale !== undefined)         { fields.push(`app_locale = $${i++}`);         values.push(resolveAppLocale(data.app_locale)); }
   if (data.city !== undefined)               { fields.push(`city = $${i++}`);               values.push(data.city); }
   if (data.date_of_birth !== undefined)      { fields.push(`date_of_birth = $${i++}`);      values.push(data.date_of_birth); }
   if (data.gender !== undefined)             { fields.push(`gender = $${i++}`);             values.push(data.gender); }
@@ -260,6 +264,7 @@ export async function updateMe(
   return {
     ...updatedUser,
     preferred_language: resolvePreferredLanguage(updatedUser.preferred_language),
+    app_locale: resolveAppLocale((updatedUser as any).app_locale),
   };
 }
 
@@ -309,6 +314,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
   if (cleanDob !== undefined) { userUpdates.push(`date_of_birth = $${pIdx++}`); userParams.push(cleanDob); }
   if (cleanGender !== undefined) { userUpdates.push(`gender = $${pIdx++}`); userParams.push(cleanGender); }
   if (data.preferred_language !== undefined) { userUpdates.push(`preferred_language = $${pIdx++}`); userParams.push(data.preferred_language); }
+  if (data.app_locale !== undefined) { userUpdates.push(`app_locale = $${pIdx++}`); userParams.push(resolveAppLocale(data.app_locale)); }
   if (data.photo_url !== undefined) { userUpdates.push(`photo_url = $${pIdx++}`); userParams.push(normalizeOptionalText(data.photo_url)); }
   if (cleanCity !== undefined) {
     userUpdates.push(`city = $${pIdx++}`);
@@ -341,6 +347,10 @@ export async function upsertPatientProfile(userId: string, data: any) {
   const careNeeds = data.care_needs !== undefined ? data.care_needs : (existing?.care_needs ?? []);
   const safetyConcerns = data.safety_concerns !== undefined ? data.safety_concerns : (existing?.safety_concerns ?? []);
   const commPrefs = data.communication_preferences !== undefined ? data.communication_preferences : (existing?.communication_preferences ?? []);
+  const rawAdditionalLangs = data.additional_languages ?? data.additionalLanguages;
+  const additionalLangs = rawAdditionalLangs !== undefined
+    ? Array.from(new Set((Array.isArray(rawAdditionalLangs) ? rawAdditionalLangs : []).map((v: any) => String(v || '').trim()).filter(Boolean)))
+    : (existing?.additional_languages ?? []);
   const otherConds = data.other_conditions !== undefined ? data.other_conditions : (existing?.other_conditions ?? []);
   const onboardingSource = existing?.onboarding_source ?? (data.onboarding_source || 'SELF');
   const careMode = existing?.care_mode ?? (onboardingSource === 'FAMILY' ? 'ASSISTED' : 'SELF');
@@ -402,6 +412,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
        care_needs,
        safety_concerns,
        communication_preferences,
+       additional_languages,
        other_conditions,
        onboarding_source,
        takes_medication,
@@ -417,7 +428,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
        location_sharing_enabled
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
      )
      ON CONFLICT (user_id) DO UPDATE SET
        emergency_contact_name     = EXCLUDED.emergency_contact_name,
@@ -432,6 +443,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
        care_needs                 = EXCLUDED.care_needs,
        safety_concerns            = EXCLUDED.safety_concerns,
        communication_preferences  = EXCLUDED.communication_preferences,
+       additional_languages       = EXCLUDED.additional_languages,
        other_conditions           = EXCLUDED.other_conditions,
        onboarding_source          = patient_profiles.onboarding_source,
        takes_medication           = EXCLUDED.takes_medication,
@@ -457,6 +469,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
       careNeeds,
       safetyConcerns,
       commPrefs,
+      additionalLangs,
       otherConds,
       onboardingSource,
       takesMedication,
@@ -512,7 +525,7 @@ export async function upsertPatientProfile(userId: string, data: any) {
 
 export async function getPatientProfile(patientId: string) {
   const result = await pool.query(
-    `SELECT pp.*, u.name, u.phone, u.photo_url, u.city, u.preferred_language, u.date_of_birth, u.gender
+    `SELECT pp.*, u.name, u.phone, u.photo_url, u.city, u.preferred_language, u.app_locale, u.date_of_birth, u.gender
      FROM users u
      LEFT JOIN patient_profiles pp ON pp.user_id = u.id
      WHERE u.id = $1`,
@@ -541,6 +554,8 @@ export async function getPatientProfile(patientId: string) {
     photo_url: row.photo_url || null,
     city: row.city || '',
     preferred_language: resolvePreferredLanguage(row.preferred_language),
+    app_locale: resolveAppLocale(row.app_locale),
+    additional_languages: Array.isArray(row.additional_languages) ? row.additional_languages : [],
     date_of_birth: formatPgDate(row.date_of_birth),
     gender: row.gender || '',
     emergency_contact_name: row.emergency_contact_name || '',
@@ -741,7 +756,7 @@ export async function updatePatientCapabilities(
 
 export async function getMyCaregiverProfile(userId: string) {
   const result = await pool.query(
-    `SELECT cp.*, u.id AS user_id, u.name, u.photo_url, u.city, u.preferred_language,
+    `SELECT cp.*, u.id AS user_id, u.name, u.photo_url, u.city, u.preferred_language, u.app_locale,
             u.is_active, u.deleted_at
      FROM users u
      LEFT JOIN caregiver_profiles cp ON cp.user_id = u.id
@@ -1001,8 +1016,12 @@ export async function upsertCaregiverProfile(userId: string, data: any) {
     );
 
     await client.query(
-      `UPDATE users SET onboarding_complete = TRUE, updated_at = NOW() WHERE id = $1`,
-      [userId],
+      `UPDATE users
+       SET onboarding_complete = TRUE,
+           app_locale = COALESCE($2, app_locale),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [userId, data.app_locale !== undefined ? resolveAppLocale(data.app_locale) : null],
     );
 
     const pubRes = await client.query(
@@ -1148,22 +1167,30 @@ export async function getCaregiverProfile(
 
   let hasActiveCircleShare = false;
   if (!isSelf) {
-    if (requesterRole && requesterRole !== 'PATIENT' && requesterRole !== 'FAMILY') {
-      throw new AppError('ROLE_NOT_PERMITTED', 'Caregiver profiles are not viewable by other caregivers', 403);
-    }
-
     const sharedRes = await pool.query(
       `SELECT 1
-       FROM caregiver_relationships cr
-       JOIN care_circles cc ON cc.id = cr.circle_id AND cc.terminated_at IS NULL
-       WHERE cr.caregiver_id = $1
-         AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+       FROM care_circles cc
+       LEFT JOIN caregiver_relationships cr
+         ON cr.circle_id = cc.id AND cr.caregiver_id = $1 AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
+       WHERE cc.terminated_at IS NULL
          AND (
-           cc.owner_id = $2
-           OR EXISTS (SELECT 1 FROM care_circle_members m WHERE m.circle_id = cc.id AND m.user_id = $2)
-           OR EXISTS (
-             SELECT 1 FROM patient_assignments pa
-             WHERE pa.relationship_id = cr.id AND pa.patient_id = $2 AND pa.is_active = TRUE
+           (
+             cr.id IS NOT NULL
+             AND (
+               cc.owner_id = $2
+               OR EXISTS (SELECT 1 FROM care_circle_members m WHERE m.circle_id = cc.id AND m.user_id = $2)
+               OR EXISTS (
+                 SELECT 1 FROM patient_assignments pa
+                 WHERE pa.relationship_id = cr.id AND pa.patient_id = $2 AND pa.is_active = TRUE
+               )
+             )
+           )
+           OR (
+             cc.owner_id = $2
+             AND EXISTS (
+               SELECT 1 FROM care_circle_members m_cg
+               WHERE m_cg.circle_id = cc.id AND m_cg.user_id = $1
+             )
            )
          )
        LIMIT 1`,
@@ -1172,6 +1199,9 @@ export async function getCaregiverProfile(
     hasActiveCircleShare = sharedRes.rows.length > 0;
 
     if (!hasActiveCircleShare) {
+      if (requesterRole && requesterRole !== 'PATIENT' && requesterRole !== 'FAMILY') {
+        throw new AppError('ROLE_NOT_PERMITTED', 'Caregiver profiles are not viewable by other caregivers', 403);
+      }
       const { validateDiscoveryAccess } = await import('../discovery/discovery.service');
       const actor = { id: requesterId, role: (requesterRole || 'PATIENT') as UserRole } as User;
       await validateDiscoveryAccess(actor, targetPatientId);
@@ -1321,9 +1351,14 @@ export async function upsertFamilyProfile(userId: string, data: any) {
     `UPDATE users
      SET onboarding_complete = TRUE,
          photo_url = COALESCE($2, photo_url),
+         app_locale = COALESCE($3, app_locale),
          updated_at = NOW()
      WHERE id = $1`,
-    [userId, syncedAvatarUrl],
+    [
+      userId,
+      syncedAvatarUrl,
+      data.app_locale !== undefined ? resolveAppLocale(data.app_locale) : null,
+    ],
   );
 
   return result.rows[0];
@@ -1576,12 +1611,19 @@ export async function changePhoneNumber(userId: string, newPhone: string, newPho
            firebase_uid = COALESCE($2, firebase_uid),
            updated_at = NOW()
        WHERE id = $3
-       RETURNING id, name, phone, email, role, preferred_language, is_active, onboarding_complete`,
+       RETURNING id, name, phone, email, role, preferred_language, app_locale, is_active, onboarding_complete`,
       [verifiedPhone, newFirebaseUid || null, userId]
     );
 
     await client.query('COMMIT');
-    return updateRes.rows[0];
+    const row = updateRes.rows[0];
+    return row
+      ? {
+          ...row,
+          preferred_language: resolvePreferredLanguage(row.preferred_language),
+          app_locale: resolveAppLocale(row.app_locale),
+        }
+      : row;
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;

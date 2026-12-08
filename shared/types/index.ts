@@ -53,6 +53,7 @@ export interface User {
   date_of_birth?: string;
   gender?: string;
   preferred_language: string;
+  app_locale?: string;
   city?: string;
   photo_url?: string;
   is_active: boolean;
@@ -87,6 +88,7 @@ export interface CareContext {
   };
   preferences?: {
     suppressEarlyRoutineConfirmation: boolean;
+    appLocale?: string;
   };
 }
 

@@ -1,3 +1,4 @@
+import { expandSpokenLanguageAliases } from '../../shared/constants/languages';
 import pool from '../../db/config';
 import { AppError } from '../../shared/errors/AppError';
 import type { User } from '../../shared/types';
@@ -307,8 +308,13 @@ function buildDiscoveryFilters(
   }
 
   if (params.languages && params.languages.length > 0) {
-    whereValues.push(params.languages);
-    caregiverClauses.push(`cp.languages_spoken && $${paramIdx++}::text[]`);
+    const expanded = expandSpokenLanguageAliases(params.languages);
+    if (expanded.length > 0) {
+      whereValues.push(expanded);
+      caregiverClauses.push(
+        `EXISTS (SELECT 1 FROM unnest(cp.languages_spoken) lang WHERE LOWER(TRIM(lang)) = ANY(SELECT LOWER(TRIM(x)) FROM unnest($${paramIdx++}::text[]) AS x))`,
+      );
+    }
   }
 
   if (params.availability && params.availability.length > 0) {

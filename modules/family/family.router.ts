@@ -15,7 +15,11 @@ import { Router, Request, Response } from 'express';
 import { authenticate, requireRoles } from '../../shared/middleware/authenticate';
 import { asyncHandler, ok } from '../../shared/utils/response';
 import { AppError } from '../../shared/errors/AppError';
-import { resolvePreferredLanguage } from '../../shared/constants/languages';
+import {
+  PreferredLanguageSchema,
+  resolveAppLocale,
+  resolvePreferredLanguage,
+} from '../../shared/constants/languages';
 import pool from '../../db/config';
 import { z } from 'zod';
 
@@ -116,17 +120,24 @@ const ProfileUpdateSchema = z.object({
   notify_on_sos:             z.boolean().optional(),
   notify_on_daily_digest:    z.boolean().optional(),
   digest_frequency:          z.enum(['DAILY', 'WEEKLY']).optional(),
+  app_locale:                PreferredLanguageSchema.optional(),
 });
 
 async function fetchJoinedFamilyProfile(userId: string) {
   const res = await pool.query(
-    `SELECT fp.*, u.name, u.photo_url, u.phone, u.city, u.date_of_birth, u.gender, u.preferred_language
+    `SELECT fp.*, u.name, u.photo_url, u.phone, u.city, u.date_of_birth, u.gender, u.preferred_language, u.app_locale
      FROM family_profiles fp JOIN users u ON u.id = fp.user_id
      WHERE fp.user_id = $1`,
     [userId],
   );
   const row = res.rows[0];
-  return row ? { ...row, preferred_language: resolvePreferredLanguage(row.preferred_language) } : null;
+  return row
+    ? {
+        ...row,
+        preferred_language: resolvePreferredLanguage(row.preferred_language),
+        app_locale: resolveAppLocale(row.app_locale),
+      }
+    : null;
 }
 
 async function syncFamilyPrefsToNotificationSettings(
@@ -167,7 +178,8 @@ router.patch('/profile',
   requireRoles('FAMILY'),
   asyncHandler(async (req: Request, res: Response) => {
     const parsed = ProfileUpdateSchema.parse(req.body);
-    const updates: any = { ...parsed };
+    const { app_locale: rawAppLocale, ...updates }: any = { ...parsed };
+    const nextAppLocale = rawAppLocale !== undefined ? resolveAppLocale(rawAppLocale) : undefined;
 
     if (updates.whatsapp_number !== undefined) {
       const trimmed = typeof updates.whatsapp_number === 'string' ? updates.whatsapp_number.trim() : '';
@@ -186,9 +198,18 @@ router.patch('/profile',
       updates.involvement_interests = [];
     }
 
+    if (nextAppLocale !== undefined) {
+      await pool.query(
+        `UPDATE users SET app_locale = $2, updated_at = NOW() WHERE id = $1`,
+        [req.user!.id, nextAppLocale],
+      );
+    }
+
     // Build dynamic SET clause
     const fields = Object.keys(updates).filter((k) => updates[k] !== undefined);
-    if (!fields.length) return ok(res, { updated: false, profile: await fetchJoinedFamilyProfile(req.user!.id) });
+    if (!fields.length) {
+      return ok(res, { updated: nextAppLocale !== undefined, profile: await fetchJoinedFamilyProfile(req.user!.id) });
+    }
 
     try {
       const setClauses = fields.map((f, i) => `${f} = $${i + 2}`).join(', ');

@@ -21,6 +21,49 @@ const PingSchema = z.object({
   location_sharing_consent: z.boolean().optional(),
 });
 
+const ConsentToggleSchema = z.object({
+  sharing_enabled: z.boolean(),
+});
+
+function isReliableMemberPing(ping: z.infer<typeof PingSchema>): boolean {
+  if (!Number.isFinite(ping.lat) || !Number.isFinite(ping.lng)) return false;
+  if (Math.abs(ping.lat) < 0.0001 && Math.abs(ping.lng) < 0.0001) return false;
+  if (ping.accuracy_m == null || !Number.isFinite(ping.accuracy_m) || ping.accuracy_m < 0 || ping.accuracy_m > svc.MAX_RELIABLE_ACCURACY_M) {
+    return false;
+  }
+  const ts = new Date(ping.recorded_at).getTime();
+  if (!Number.isFinite(ts)) return false;
+  const now = Date.now();
+  if (ts > now + svc.MAX_FUTURE_CLOCK_SKEW_MS) return false;
+  if (now - ts > svc.MAX_MEMBER_LOCATION_AGE_MS) return false;
+  return true;
+}
+
+export async function getMemberConsent(req: Request, res: Response) {
+  const consent = await svc.getMemberLocationConsent(req.user!.id);
+  ok(res, { consent });
+}
+
+export async function updateMemberConsent(req: Request, res: Response) {
+  const { sharing_enabled } = ConsentToggleSchema.parse(req.body ?? {});
+  const consent = await svc.setMemberLocationConsent(req.user!.id, sharing_enabled);
+  const patientIds = await svc.resolveAuthorizedPatientIdsForMember(req.user!.id, req.user!.role);
+
+  try {
+    const { io } = await import('../../server');
+    for (const pid of patientIds) {
+      io.to(`patient:${pid}`).emit('care-circle:member-consent', {
+        patient_id: pid,
+        user_id: req.user!.id,
+        role: req.user!.role,
+        sharing_enabled: Boolean(consent.sharing_enabled),
+      });
+    }
+  } catch (_) {}
+
+  ok(res, { consent });
+}
+
 const ObservationSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
@@ -125,7 +168,7 @@ export async function ping(req: Request, res: Response) {
 
     created(res, { ping });
   } else {
-    // Caregiver or Family location sharing requires explicit per-session/per-payload consent
+    // Caregiver or Family location sharing requires both explicit payload consent AND persistent DB opt-in
     const explicitConsent =
       data.consent_granted === true || data.location_sharing_consent === true;
     if (!explicitConsent) {
@@ -136,41 +179,27 @@ export async function ping(req: Request, res: Response) {
       });
       return;
     }
+    const serverConsent = await svc.getMemberLocationConsent(req.user!.id);
+    if (!serverConsent.sharing_enabled) {
+      ok(res, {
+        skipped: true,
+        sharing_enabled: false,
+        reason: 'MEMBER_CONSENT_DISABLED',
+      });
+      return;
+    }
+
+    if (!isReliableMemberPing(data)) {
+      ok(res, {
+        skipped: true,
+        sharing_enabled: true,
+        reason: 'LOW_ACCURACY_OR_INVALID_SAMPLE',
+      });
+      return;
+    }
 
     await svc.upsertUserLocation(req.user!.id, data);
-
-    // Resolve canonically associated patients for broadcasting
-    let patientIds: string[] = [];
-    if (req.user!.role === 'CAREGIVER') {
-      const cgRes = await pool.query(
-        `SELECT DISTINCT pa.patient_id
-         FROM patient_assignments pa
-         JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
-         JOIN care_circles c ON cr.circle_id = c.id
-         WHERE cr.caregiver_id = $1
-           AND pa.is_active = TRUE
-           AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
-           AND c.terminated_at IS NULL`,
-        [req.user!.id]
-      );
-      patientIds = cgRes.rows.map((r: any) => r.patient_id);
-    } else {
-      const famRes = await pool.query(
-        `SELECT DISTINCT pca.patient_id
-         FROM patient_circle_associations pca
-         JOIN care_circles c ON pca.circle_id = c.id
-         WHERE c.terminated_at IS NULL
-           AND (
-             c.owner_id = $1
-             OR EXISTS (
-               SELECT 1 FROM care_circle_members m
-               WHERE m.circle_id = c.id AND m.user_id = $1
-             )
-           )`,
-        [req.user!.id]
-      );
-      patientIds = famRes.rows.map((r: any) => r.patient_id);
-    }
+    const patientIds = await svc.resolveAuthorizedPatientIdsForMember(req.user!.id, req.user!.role);
 
     try {
       const { io } = await import('../../server');
@@ -184,7 +213,9 @@ export async function ping(req: Request, res: Response) {
             name: req.user!.name,
             lat: data.lat,
             lng: data.lng,
+            accuracy_m: data.accuracy_m ?? null,
             recorded_at: data.recorded_at,
+            sharing_enabled: true,
           }
         });
       }
@@ -239,16 +270,29 @@ export async function batchSync(req: Request, res: Response) {
 
     created(res, { synced: saved.length });
   } else {
-    // Caregiver or Family batch sync — only persist explicitly consented pings
+    // Caregiver or Family batch sync — enforce persistent DB consent, payload consent, and sample reliability
+    const serverConsent = await svc.getMemberLocationConsent(req.user!.id);
+    if (!serverConsent.sharing_enabled) {
+      ok(res, {
+        synced: 0,
+        skipped: true,
+        sharing_enabled: false,
+        reason: 'MEMBER_CONSENT_DISABLED',
+      });
+      return;
+    }
+
     const consentedPings = pings.filter(
-      (p) => p.consent_granted === true || p.location_sharing_consent === true,
+      (p) =>
+        (p.consent_granted === true || p.location_sharing_consent === true) &&
+        isReliableMemberPing(p),
     );
     if (consentedPings.length === 0) {
       ok(res, {
         synced: 0,
         skipped: true,
-        sharing_enabled: false,
-        reason: 'EXPLICIT_CONSENT_REQUIRED',
+        sharing_enabled: true,
+        reason: 'NO_VALID_CONSENTED_SAMPLES',
       });
       return;
     }
@@ -262,37 +306,7 @@ export async function batchSync(req: Request, res: Response) {
 
     if (sorted.length > 0) {
       const last = sorted[sorted.length - 1]!;
-      let patientIds: string[] = [];
-      if (req.user!.role === 'CAREGIVER') {
-        const cgRes = await pool.query(
-          `SELECT DISTINCT pa.patient_id
-           FROM patient_assignments pa
-           JOIN caregiver_relationships cr ON pa.relationship_id = cr.id
-           JOIN care_circles c ON cr.circle_id = c.id
-           WHERE cr.caregiver_id = $1
-             AND pa.is_active = TRUE
-             AND cr.status IN ('ACTIVE', 'NOTICE_PERIOD')
-             AND c.terminated_at IS NULL`,
-          [req.user!.id]
-        );
-        patientIds = cgRes.rows.map((r: any) => r.patient_id);
-      } else {
-        const famRes = await pool.query(
-          `SELECT DISTINCT pca.patient_id
-           FROM patient_circle_associations pca
-           JOIN care_circles c ON pca.circle_id = c.id
-           WHERE c.terminated_at IS NULL
-             AND (
-               c.owner_id = $1
-               OR EXISTS (
-                 SELECT 1 FROM care_circle_members m
-                 WHERE m.circle_id = c.id AND m.user_id = $1
-               )
-             )`,
-          [req.user!.id]
-        );
-        patientIds = famRes.rows.map((r: any) => r.patient_id);
-      }
+      const patientIds = await svc.resolveAuthorizedPatientIdsForMember(req.user!.id, req.user!.role);
 
       try {
         const { io } = await import('../../server');
@@ -306,7 +320,9 @@ export async function batchSync(req: Request, res: Response) {
               name: req.user!.name,
               lat: last.lat,
               lng: last.lng,
+              accuracy_m: last.accuracy_m ?? null,
               recorded_at: last.recorded_at,
+              sharing_enabled: true,
             }
           });
         }

@@ -42,6 +42,9 @@ export interface SubmitJoinCapabilitiesDTO {
   findCaregivers?: boolean;
   can_manage_own_routines?: boolean;
   can_find_caregivers?: boolean;
+  approveOwnerCareAssignment?: boolean;
+  requested_owner_care_assignment?: boolean;
+  allowOwnerMemoryManagement?: boolean;
 }
 
 export interface ReviewJoinRequestDTO {
@@ -60,6 +63,12 @@ export interface SetMemberPermissionsDTO {
 
 export interface EstablishCaregiverRelationshipDTO {
   caregiverId: string;
+  careRequestId?: string;
+}
+
+export interface CareAgreementProposalDTO {
+  allowMemoryManagement?: boolean;
+  reason?: string;
 }
 
 export interface CaregiverNoticeDTO {

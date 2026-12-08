@@ -17,7 +17,7 @@ export interface CapabilityChangeProposalDTO {
 }
 
 export class CapabilityRequestsService {
-  private async isFamilyReviewerForCircle(
+  private async isCircleCapabilityReviewer(
     circleId: string,
     actorId: string,
     ownerId: string,
@@ -25,7 +25,10 @@ export class CapabilityRequestsService {
   ): Promise<boolean> {
     if (ownerId === actorId) {
       const ownerRes = await db.query('SELECT role, is_active FROM users WHERE id = $1', [actorId]);
-      return Boolean(ownerRes.rows[0]?.is_active && ownerRes.rows[0]?.role === 'FAMILY');
+      return Boolean(
+        ownerRes.rows[0]?.is_active &&
+        (ownerRes.rows[0]?.role === 'FAMILY' || ownerRes.rows[0]?.role === 'CAREGIVER')
+      );
     }
 
     const permRes = await db.query(
@@ -52,10 +55,6 @@ export class CapabilityRequestsService {
     actor: { id: string; role: string },
     db: any = pool,
   ) {
-    if (actor.role === 'CAREGIVER') {
-      throw new AppError('FORBIDDEN', 'Caregivers cannot access or modify Patient capability agreements', 403);
-    }
-
     const assocRes = await db.query(
       `SELECT c.id, c.owner_id, c.terminated_at
        FROM patient_circle_associations pca
@@ -70,11 +69,21 @@ export class CapabilityRequestsService {
     }
 
     if (actor.id === patientId) {
-      return { circle, isPatient: true, isFamily: false, isFamilyReviewer: false };
+      return {
+        circle,
+        isPatient: true,
+        isCoordinator: false,
+        isCoordinatorReviewer: false,
+        actorRole: 'PATIENT' as const,
+      };
     }
 
     if (actor.role === 'PATIENT') {
       throw new AppError('FORBIDDEN', 'Patients cannot view or modify another Patient\'s capability requests', 403);
+    }
+
+    if (actor.role === 'CAREGIVER' && circle.owner_id !== actor.id) {
+      throw new AppError('FORBIDDEN', 'Non-owner Caregivers cannot access or modify Patient capability agreements', 403);
     }
 
     const memberRes = await db.query(
@@ -95,8 +104,14 @@ export class CapabilityRequestsService {
       throw new AppError('FORBIDDEN', 'Access denied for this Care Circle patient', 403);
     }
 
-    const isFamilyReviewer = await this.isFamilyReviewerForCircle(circleId, actor.id, circle.owner_id, db);
-    return { circle, isPatient: false, isFamily: true, isFamilyReviewer };
+    const isCoordinatorReviewer = await this.isCircleCapabilityReviewer(circleId, actor.id, circle.owner_id, db);
+    return {
+      circle,
+      isPatient: false,
+      isCoordinator: true,
+      isCoordinatorReviewer,
+      actorRole: (actor.role === 'CAREGIVER' ? 'CAREGIVER' : 'FAMILY') as 'CAREGIVER' | 'FAMILY',
+    };
   }
 
   async listCapabilityChangeRequests(
@@ -140,15 +155,15 @@ export class CapabilityRequestsService {
       await client.query('BEGIN');
 
       const ctx = await this.assertParticipant(circleId, patientId, actor, client);
-      if (ctx.isFamily && !ctx.isFamilyReviewer) {
+      if (ctx.isCoordinator && !ctx.isCoordinatorReviewer) {
         throw new AppError(
           'FORBIDDEN',
-          'Only the Family Circle Owner or a Family member with "Manage Member Permissions" can propose capability changes',
+          'Only the Circle Owner or a Family member with "Manage Member Permissions" can propose capability changes',
           403
         );
       }
 
-      const initiatorRole = ctx.isPatient ? 'PATIENT' : 'FAMILY';
+      const initiatorRole = ctx.isPatient ? 'PATIENT' : ctx.actorRole;
       const cleanReason = typeof dto.reason === 'string' ? dto.reason.trim().slice(0, 500) : null;
 
       const insertRes = await client.query(
@@ -170,6 +185,53 @@ export class CapabilityRequestsService {
 
       await client.query('COMMIT');
       const created = insertRes.rows[0];
+
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        if (created.initiator_role === 'PATIENT') {
+          const revRes = await pool.query(
+            `SELECT c.owner_id AS uid
+             FROM care_circles c
+             JOIN users u ON u.id = c.owner_id AND u.role IN ('FAMILY', 'CAREGIVER') AND u.is_active = TRUE AND u.deleted_at IS NULL
+             WHERE c.id = $1
+             UNION
+             SELECT m.user_id AS uid
+             FROM care_circle_members m
+             JOIN circle_permissions p ON p.member_id = m.id AND p.permission_name = 'Manage Member Permissions'
+             JOIN users u ON u.id = m.user_id AND u.role = 'FAMILY' AND u.is_active = TRUE AND u.deleted_at IS NULL
+             WHERE m.circle_id = $1`,
+            [circleId],
+          );
+          for (const rev of revRes.rows) {
+            if (rev.uid === actor.id) continue;
+            await createInAppNotification({
+              userId: rev.uid,
+              patientId,
+              notificationType: 'CAPABILITY_REQUEST_CREATED',
+              priority: 'MEDIUM',
+              titleKey: 'notifications.capabilityPatientTitle',
+              bodyKey: 'notifications.capabilityPatientBody',
+              templateParams: {},
+              title: 'Patient Setting Request',
+              body: 'A Care Circle patient requested a care mode or capability review.',
+              payload: { circleId, patientId, requestId: created.id, route_hint: 'care_circle' },
+            }).catch(() => {});
+          }
+        } else {
+          await createInAppNotification({
+            userId: patientId,
+            patientId,
+            notificationType: 'CAPABILITY_REQUEST_CREATED',
+            priority: 'MEDIUM',
+            titleKey: 'notifications.capabilityProposalTitle',
+            bodyKey: 'notifications.capabilityProposalBody',
+            templateParams: {},
+            title: 'Care Setting Proposal',
+            body: 'Your Care Circle proposed an update to your care settings. Open SureStep to review.',
+            payload: { circleId, patientId, requestId: created.id, route_hint: 'care_circle' },
+          }).catch(() => {});
+        }
+      } catch (_) {}
 
       try {
         const { io } = await import('../../server');
@@ -244,19 +306,19 @@ export class CapabilityRequestsService {
       }
 
       if (reqRow.initiator_role === 'PATIENT') {
-        if (!ctx.isFamily || !ctx.isFamilyReviewer) {
+        if (!ctx.isCoordinator || !ctx.isCoordinatorReviewer) {
           throw new AppError(
             'FORBIDDEN',
-            'Only an authorized Family member can review a Patient-initiated capability request',
+            'Only the Circle Owner or an authorized Family member can review a Patient-initiated capability request',
             403
           );
         }
       } else {
-        // Family-initiated change requires explicit agreement from the Patient themselves.
+        // Circle-initiated change (Family or Caregiver Owner) requires explicit agreement from the Patient themselves.
         if (actor.id !== patientId) {
           throw new AppError(
             'PATIENT_CONSENT_REQUIRED',
-            'Family-proposed capability changes require explicit confirmation from the Patient',
+            'Care Circle capability proposals require explicit confirmation from the Patient',
             403
           );
         }
@@ -344,6 +406,38 @@ export class CapabilityRequestsService {
         request: updatedReqRes.rows[0],
         capabilities: updatedCapabilities,
       };
+
+      try {
+        const { createInAppNotification } = await import('../notifications/notification.service');
+        const decisionWord = nextStatus === 'ACCEPTED' ? 'accepted' : 'declined';
+        const recipients = new Set<string>();
+        if (reqRow.requested_by && reqRow.requested_by !== actor.id) {
+          recipients.add(String(reqRow.requested_by));
+        }
+        if (patientId !== actor.id && patientId !== reqRow.requested_by) {
+          recipients.add(patientId);
+        }
+        for (const uid of recipients) {
+          await createInAppNotification({
+            userId: uid,
+            patientId,
+            notificationType: 'CAPABILITY_REQUEST_DECISION',
+            priority: 'MEDIUM',
+            titleKey:
+              nextStatus === 'ACCEPTED'
+                ? 'notifications.capabilityApprovedTitle'
+                : 'notifications.capabilityDeclinedTitle',
+            bodyKey:
+              nextStatus === 'ACCEPTED'
+                ? 'notifications.capabilityApprovedBody'
+                : 'notifications.capabilityDeclinedBody',
+            templateParams: {},
+            title: `Care Setting Request ${nextStatus === 'ACCEPTED' ? 'Approved' : 'Declined'}`,
+            body: `A proposed Care Circle setting change was ${decisionWord}.`,
+            payload: { circleId, patientId, requestId, decision: nextStatus, route_hint: 'care_circle' },
+          }).catch(() => {});
+        }
+      } catch (_) {}
 
       try {
         const { io } = await import('../../server');

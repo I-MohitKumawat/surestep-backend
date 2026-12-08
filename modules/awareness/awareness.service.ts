@@ -252,6 +252,9 @@ export async function evaluateAwareness(
           await sendToCareCircle(patientId, {
             title: '✅ Patient Returned Safely',
             body:  `${patientName} ${STATE_LABELS.ZONE_ENTER} (${zone.label}).`,
+            titleKey: 'notifications.zoneReturnTitle',
+            bodyKey:  'notifications.zoneReturnBody',
+            templateParams: { patientName, zoneName: zone.label },
             data:  {
               type:    'ZONE_ENTER',
               patientId,
@@ -268,6 +271,9 @@ export async function evaluateAwareness(
       await sendToCareCircle(patientId, {
         title: '📍 Approaching Zone Boundary',
         body:  `${patientName} ${STATE_LABELS.APPROACHING_BOUNDARY} (${zone.label}).`,
+        titleKey: 'notifications.zoneApproachingTitle',
+        bodyKey:  'notifications.zoneApproachingBody',
+        templateParams: { patientName, zoneName: zone.label },
         data:  {
           type:    'APPROACHING_BOUNDARY',
           patientId,
@@ -281,6 +287,9 @@ export async function evaluateAwareness(
       await sendToCareCircle(patientId, {
         title: '🚨 Emergency: Patient Stationary Outside Safe Zone',
         body:  `${patientName} has been stationary outside a safe zone for over 10 minutes. Immediate attention required.`,
+        titleKey: 'notifications.stationaryUnknownTitle',
+        bodyKey:  'notifications.stationaryUnknownBody',
+        templateParams: { patientName },
         data:  { type: 'STATIONARY_UNKNOWN', patientId },
       }, 'ZONE_EXIT');
     }
